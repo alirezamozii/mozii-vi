@@ -307,7 +307,7 @@ enum Kind {
 /// The stats panel's width at 100%, and the most rows it shows (every part on): rows of a
 /// name and a number, rows of smaller text, and lines between parts.
 const STATS_WIDTH: u32 = 264;
-const STATS_MOST: (u32, u32, u32) = (22, 7, 7);
+const STATS_MOST: (u32, u32, u32) = (22, 10, 8);
 /// The most bars under the graphs ([`below`]).
 const BARS: u32 = 2;
 
@@ -347,6 +347,7 @@ struct Parts {
     specs: bool,
     cost: bool,
     graphs: bool,
+    io: bool,
 }
 
 fn parts() -> Parts {
@@ -365,6 +366,7 @@ fn parts() -> Parts {
         specs: on("DARNER_PANEL_SPECS", true),
         cost: on("DARNER_PANEL_COST", false),
         graphs: on("DARNER_PANEL_GRAPHS", true),
+        io: on("DARNER_PANEL_IO", cfg!(feature = "tracy")),
     }
 }
 
@@ -640,6 +642,12 @@ struct Numbers {
     rays: (&'static str, bool),
     /// The PC's parts (`specs.rs`).
     specs: Vec<String>,
+    /// Optional per-second PCIe I/O, fence sync wait, and draw-call rates (`prof.rs`).
+    telemetry: Option<crate::prof::TelemetryRate>,
+    /// Optional NVIDIA NVML wattage/clock/temperature sample (`nvml.rs`).
+    nvml: Option<crate::nvml::NvmlSample>,
+    /// Optional live Dynamic Resolution Scaling percentage (`DARNER_DRS=1`).
+    drs_pct: Option<u32>,
 }
 
 /// The rows: the parts shown, top to bottom, a line between two of them.
@@ -721,6 +729,23 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
     if parts.specs && !n.specs.is_empty() {
         groups.push(n.specs.iter().map(|line| StatRow::Line(line.chars().take(COLUMNS as usize).collect())).collect());
     }
+    if parts.io {
+        let mut io_rows = Vec::new();
+        if let Some(rate) = n.telemetry {
+            io_rows.push(StatRow::Line(format!("PCIE UP {:.1} MB/S  RD {:.1} MB/S", rate.pcie_upload_mb_s, rate.pcie_readback_mb_s)));
+            io_rows.push(StatRow::Line(format!("SYNC WAIT {:.1} MS/S  DRAWS {:.0}/S", rate.sync_wait_ms_s, rate.draw_calls_s)));
+        }
+        if let Some(nv) = n.nvml {
+            io_rows.push(StatRow::Line(nv.format_hud_line(None)));
+        }
+        if let Some(pct) = n.drs_pct {
+            let fw = if crate::nvml::nan_firewall_on() { "ON" } else { "OFF" };
+            io_rows.push(StatRow::Line(format!("DRS SCALE {pct}%  NAN FW {fw}")));
+        }
+        if !io_rows.is_empty() {
+            groups.push(io_rows);
+        }
+    }
     if parts.cost {
         groups.push(vec![small("panel.metric.panel_cost", tr_format("panel.cost.microseconds_per_frame", &[&format_args!("{:.0}", n.cost)]))]);
     }
@@ -797,6 +822,9 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         hdr: crate::host::hdr_display_info().filter(|_| super::hdr_active()).map(|[_, max, _]| max.round() as u32),
         rays,
         specs: if parts.specs { super::specs::lines(host, COLUMNS as usize) } else { Vec::new() },
+        telemetry: None,
+        nvml: None,
+        drs_pct: None,
     }
 }
 
@@ -1278,6 +1306,8 @@ pub(super) struct Panel {
     times: Option<[f64; TIMES]>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
+    /// Raw telemetry totals at the last panel refresh for per-second rates.
+    telem: (crate::prof::TelemetrySnapshot, Instant),
 }
 
 impl Panel {
@@ -1305,6 +1335,7 @@ impl Panel {
             shown_below: Vec::new(),
             times: None,
             cpu: None,
+            telem: (crate::prof::TelemetrySnapshot::now(), now),
         }
     }
 
@@ -1366,6 +1397,21 @@ impl Panel {
         let pc = self.sample(1e3 / ms.max(0.001), host);
         let parts = parts();
         let mut numbers = numbers(c, ms, self.worst, cost, pc, self.output, host, parts);
+        let telem_now = crate::prof::TelemetrySnapshot::now();
+        let telem_secs = now.saturating_duration_since(self.telem.1).as_secs_f64();
+        let rate = telem_now.rate_since(self.telem.0, telem_secs);
+        self.telem = (telem_now, now);
+        numbers.telemetry = Some(rate);
+        let gpu_busy_ms = (ms - (c[1] / 1e3).min(ms)) as f32;
+        if crate::nvml::drs_enabled() {
+            let pct = crate::nvml::step_drs(gpu_busy_ms);
+            if parts.io {
+                numbers.drs_pct = Some(pct);
+            }
+        }
+        if parts.io {
+            numbers.nvml = crate::nvml::sample();
+        }
         let times = smoothed(self.times, time_samples(&c, ms));
         self.times = Some(times);
         numbers.submit = time_pieces(&times);
@@ -2058,11 +2104,14 @@ mod tests {
             hdr: Some(400),
             rays: ("panel.ray_tracing.hardware", true),
             specs: vec!["W".repeat(COLUMNS as usize + 5); 4],
+            telemetry: None,
+            nvml: None,
+            drs_pct: None,
         }
     }
 
-    const ALL: Parts = Parts { fps: true, game: true, picture: true, gpu: true, memory: true, cpu: true, specs: true, cost: true, graphs: true };
-    const NONE: Parts = Parts { fps: false, game: false, picture: false, gpu: false, memory: false, cpu: false, specs: false, cost: false, graphs: false };
+    const ALL: Parts = Parts { fps: true, game: true, picture: true, gpu: true, memory: true, cpu: true, specs: true, cost: true, graphs: true, io: false };
+    const NONE: Parts = Parts { fps: false, game: false, picture: false, gpu: false, memory: false, cpu: false, specs: false, cost: false, graphs: false, io: false };
 
     /// Every part shows its rows, and only while it is on; a line lies between two parts,
     /// never first or last.
@@ -2572,5 +2621,31 @@ mod tests {
         assert_eq!(corner(100, (264, 400), (1920, 1080), (false, true)), (10, 1080 - 400 - 10));
         assert_eq!(corner(100, (264, 400), (1920, 1080), (true, true)), (1920 - 264 - 10, 1080 - 400 - 10));
         assert_eq!(corner(100, (264, 400), (268, 300), (true, true)), (0, 0));
+    }
+
+    #[test]
+    fn io_part_renders_nvml_and_drs_lines_when_enabled() {
+        let mut n = fullest();
+        n.nvml = Some(crate::nvml::NvmlSample {
+            watts: 115.0,
+            core_mhz: 2475,
+            mem_mhz: 8001,
+            temp_c: 73,
+            pcie_tx_mb_s: 15.0,
+            pcie_rx_mb_s: 320.0,
+        });
+        n.drs_pct = Some(96);
+        assert!(rows(&n, Parts { io: false, ..NONE }).is_empty());
+        let io_rows = rows(&n, Parts { io: true, ..NONE });
+        assert_eq!(io_rows.len(), 2);
+        let text: Vec<&str> = io_rows
+            .iter()
+            .filter_map(|r| match r {
+                StatRow::Line(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text[0].contains("115W") && text[0].contains("2475"));
+        assert!(text[1].contains("DRS SCALE 96%"));
     }
 }

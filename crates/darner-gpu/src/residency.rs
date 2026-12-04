@@ -406,7 +406,15 @@ pub(crate) fn host_texture_idle_ms() -> Option<u64> {
     if !*ON.get_or_init(|| std::env::var_os("DARNER_HOST_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return None;
     }
-    host_texture_idle_for(headroom()?, total_physical())
+    let ram_idle = headroom().and_then(|h| host_texture_idle_for(h, total_physical()));
+    let vram_idle = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .and_then(|[budget, used, _, _]| host_texture_idle_for_vram(budget, used, crate::autotune::vram_headroom_bytes()));
+    match (ram_idle, vram_idle) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn host_room_low() -> bool {
@@ -426,6 +434,19 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     if head < 8 * GIB {
         Some(1_000)
     } else if head < line {
+        Some(5_000)
+    } else {
+        None
+    }
+}
+
+fn host_texture_idle_for_vram(budget: u64, used: u64, headroom_bytes: u64) -> Option<u64> {
+    if budget == 0 {
+        return None;
+    }
+    if used.saturating_add(headroom_bytes) >= budget {
+        Some(1_000)
+    } else if budget <= 10 * GIB && used.saturating_mul(10) >= budget.saturating_mul(8) {
         Some(5_000)
     } else {
         None
@@ -805,6 +826,183 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     );
 }
 
+/// (`DARNER_HEAP_DEFRAG=1`): compacts fragmented placed heaps deterministically
+/// during low-draw loading screens or scene-cut gaps.
+pub(crate) fn heap_defrag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_HEAP_DEFRAG"))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoadingScreenDetector {
+    low_draw_threshold: u64,
+    consecutive_needed: u32,
+    scene_cut_gap_ms: u64,
+    low_streak: u32,
+    last_frame_ms: u64,
+}
+
+impl LoadingScreenDetector {
+    pub(crate) const fn new(low_draw_threshold: u64, consecutive_needed: u32, scene_cut_gap_ms: u64) -> Self {
+        Self {
+            low_draw_threshold,
+            consecutive_needed,
+            scene_cut_gap_ms,
+            low_streak: 0,
+            last_frame_ms: 0,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, draw_calls: u64, now_ms: u64) -> bool {
+        let gap = if self.last_frame_ms != 0 {
+            now_ms.saturating_sub(self.last_frame_ms)
+        } else {
+            0
+        };
+        self.last_frame_ms = now_ms;
+        if draw_calls <= self.low_draw_threshold {
+            self.low_streak = self.low_streak.saturating_add(1);
+        } else {
+            self.low_streak = 0;
+        }
+        self.low_streak >= self.consecutive_needed || gap >= self.scene_cut_gap_ms
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedHeapBlock {
+    pub(crate) id: u64,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) movable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactionMove {
+    pub(crate) block_id: u64,
+    pub(crate) src_offset: u64,
+    pub(crate) dst_offset: u64,
+    pub(crate) size: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PlacedHeapDefragmenter {
+    blocks: Vec<PlacedHeapBlock>,
+    alignment: u64,
+}
+
+impl PlacedHeapDefragmenter {
+    pub(crate) fn new(alignment: u64) -> Self {
+        Self {
+            blocks: Vec::new(),
+            alignment: alignment.max(64 << 10),
+        }
+    }
+
+    pub(crate) fn upsert_block(&mut self, block: PlacedHeapBlock) {
+        if let Some(existing) = self.blocks.iter_mut().find(|b| b.id == block.id) {
+            *existing = block;
+        } else {
+            self.blocks.push(block);
+        }
+        self.blocks.sort_unstable_by_key(|b| b.offset);
+    }
+
+    pub(crate) fn remove_block(&mut self, id: u64) {
+        self.blocks.retain(|b| b.id != id);
+    }
+
+    pub(crate) fn fragmentation_ratio(&self) -> f64 {
+        let Some(span_end) = self.blocks.iter().map(|b| b.offset.saturating_add(b.size)).max() else {
+            return 0.0;
+        };
+        if span_end == 0 {
+            return 0.0;
+        }
+        let allocated: u64 = self.blocks.iter().map(|b| b.size).sum();
+        span_end.saturating_sub(allocated) as f64 / span_end as f64
+    }
+
+    /// Plans deterministic slide moves for movable blocks within `max_moves_bytes`
+    /// toward lowest aligned free offsets, updating internal block offsets in lockstep.
+    pub(crate) fn plan_compaction_moves(&mut self, max_moves_bytes: u64) -> Vec<CompactionMove> {
+        self.blocks.sort_unstable_by_key(|b| b.offset);
+        let mut moves = Vec::new();
+        let mut budget = max_moves_bytes;
+        let mut cursor = 0u64;
+        for block in &mut self.blocks {
+            cursor = cursor.next_multiple_of(self.alignment);
+            if !block.movable {
+                cursor = cursor.max(block.offset.saturating_add(block.size));
+                continue;
+            }
+            if block.offset > cursor && block.size <= budget {
+                let dst = cursor;
+                moves.push(CompactionMove {
+                    block_id: block.id,
+                    src_offset: block.offset,
+                    dst_offset: dst,
+                    size: block.size,
+                });
+                block.offset = dst;
+                budget -= block.size;
+                cursor = dst.saturating_add(block.size);
+            } else {
+                cursor = cursor.max(block.offset.saturating_add(block.size));
+            }
+        }
+        self.blocks.sort_unstable_by_key(|b| b.offset);
+        moves
+    }
+}
+
+static DEFRAG_DETECTOR: std::sync::Mutex<LoadingScreenDetector> =
+    std::sync::Mutex::new(LoadingScreenDetector::new(16, 4, 400));
+static DEFRAG_PLANNER: std::sync::LazyLock<std::sync::Mutex<PlacedHeapDefragmenter>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PlacedHeapDefragmenter::new(64 << 10)));
+
+#[allow(dead_code)]
+pub(crate) fn register_placed_heap_block(id: u64, offset: u64, size: u64, movable: bool) {
+    if !heap_defrag_on() {
+        return;
+    }
+    DEFRAG_PLANNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upsert_block(PlacedHeapBlock { id, offset, size, movable });
+}
+
+#[allow(dead_code)]
+pub(crate) fn unregister_placed_heap_block(id: u64) {
+    if !heap_defrag_on() {
+        return;
+    }
+    DEFRAG_PLANNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_block(id);
+}
+
+/// Called from `tex_defrag_on_present`; returns compaction moves to execute
+/// when `DARNER_HEAP_DEFRAG=1` and a safe loading-screen / scene-cut window is open.
+pub(crate) fn notify_present_frame(draw_calls: u64, now_ms: u64) -> Vec<CompactionMove> {
+    if !heap_defrag_on() {
+        return Vec::new();
+    }
+    let trigger = DEFRAG_DETECTOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(draw_calls, now_ms);
+    if !trigger {
+        return Vec::new();
+    }
+    let mut planner = DEFRAG_PLANNER.lock().unwrap_or_else(|e| e.into_inner());
+    if planner.fragmentation_ratio() < 0.15 {
+        return Vec::new();
+    }
+    planner.plan_compaction_moves(16 * MIB)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1203,15 @@ mod tests {
     }
 
     #[test]
+    fn vram_pressure_shortens_unmapped_texture_idle_even_with_plenty_of_ram() {
+        let budget_8gb = 7_500 * MIB;
+        assert_eq!(host_texture_idle_for_vram(budget_8gb, 4_000 * MIB, 512 * MIB), None);
+        assert_eq!(host_texture_idle_for_vram(budget_8gb, 6_100 * MIB, 512 * MIB), Some(5_000));
+        assert_eq!(host_texture_idle_for_vram(budget_8gb, 7_100 * MIB, 512 * MIB), Some(1_000));
+        assert_eq!(host_texture_idle_for_vram(0, 7_100 * MIB, 512 * MIB), None);
+    }
+
+    #[test]
     fn a_scaled_default_takes_the_switch_and_falls_back_by_host_size() {
         // An explicit value decides on any host, 0 included.
         assert_eq!(scaled_default_with(true, Some(0), 128, 1024), 0);
@@ -1013,5 +1220,52 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn loading_screen_detector_triggers_on_low_draw_or_scene_cut() {
+        let mut det = LoadingScreenDetector::new(12, 3, 250);
+        assert!(!det.observe(500, 100));
+        assert!(!det.observe(8, 116));
+        assert!(!det.observe(4, 132));
+        // Third consecutive low-draw frame triggers safe compaction window.
+        assert!(det.observe(2, 148));
+        // Normal gameplay resets streak, but long scene-cut gap (>= 250 ms) triggers once.
+        assert!(!det.observe(600, 164));
+        assert!(det.observe(400, 450));
+    }
+
+    #[test]
+    fn placed_heap_defragmenter_compacts_within_frame_budget() {
+        let align = 64 << 10;
+        let mut defrag = PlacedHeapDefragmenter::new(align);
+        defrag.upsert_block(PlacedHeapBlock { id: 1, offset: 0, size: align, movable: false });
+        // Leave a 2-tile hole at [1*align .. 3*align).
+        defrag.upsert_block(PlacedHeapBlock { id: 2, offset: 3 * align, size: 2 * align, movable: true });
+        defrag.upsert_block(PlacedHeapBlock { id: 3, offset: 6 * align, size: 2 * align, movable: true });
+        assert!(defrag.fragmentation_ratio() > 0.35);
+        // Budget allows moving block 2 (2*align), leaving block 3 for the next frame.
+        let moves = defrag.plan_compaction_moves(2 * align);
+        assert_eq!(
+            moves,
+            vec![CompactionMove {
+                block_id: 2,
+                src_offset: 3 * align,
+                dst_offset: align,
+                size: 2 * align,
+            }]
+        );
+        // Second frame compacts block 3 right behind block 2 (3 * align).
+        let moves2 = defrag.plan_compaction_moves(16 * MIB);
+        assert_eq!(
+            moves2,
+            vec![CompactionMove {
+                block_id: 3,
+                src_offset: 6 * align,
+                dst_offset: 3 * align,
+                size: 2 * align,
+            }]
+        );
+        assert_eq!(defrag.fragmentation_ratio(), 0.0);
     }
 }

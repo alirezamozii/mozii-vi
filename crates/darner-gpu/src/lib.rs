@@ -23,6 +23,7 @@ mod alias_rt;
 mod backing;
 #[cfg(windows)]
 mod barstat;
+mod bump_arena;
 mod ambient;
 mod bench;
 #[cfg(windows)]
@@ -80,6 +81,11 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpudetile;
+#[cfg(windows)]
+mod gpubcpack;
+mod nvml;
+#[cfg(windows)]
+mod vrs_mask;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -259,6 +265,8 @@ mod popwatch;
 pub mod procmem;
 #[cfg(windows)]
 mod primitive;
+#[cfg(windows)]
+pub(crate) mod prof;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
@@ -322,6 +330,8 @@ mod sharpen;
 mod stall;
 mod switch;
 mod hot;
+#[cfg(windows)]
+pub(crate) mod autotune;
 // Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
 // `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]

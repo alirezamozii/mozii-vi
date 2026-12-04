@@ -83,6 +83,8 @@ pub(crate) struct Pending {
     screen_dropped: AtomicU64,
     /// Draws dropped while it was not made yet ([`most_dropped`]).
     dropped_draws: AtomicU64,
+    /// Live draws/dispatches that requested this pipeline (for [`crate::autotune`] PGO).
+    draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
     /// What this pipeline was waited for so far, in milliseconds
@@ -390,6 +392,7 @@ impl Pending {
             asked_frame: AtomicU64::new(0),
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
+            draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
@@ -422,7 +425,9 @@ impl Pending {
         self.make_with(|driver_oom| {
             let began = Instant::now();
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let elapsed_ms = began.elapsed().as_millis() as u64;
+            super::library::note_time(&self.key, elapsed_ms);
+            crate::autotune::note_pipeline_compile(&self.key, elapsed_ms);
             made
         });
     }
@@ -673,6 +678,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         first_use(p);
+    }
+    let hits = p.draws.fetch_add(1, Ordering::Relaxed) + 1;
+    if hits == 1 || hits.is_multiple_of(64) {
+        crate::autotune::note_pipeline_use(&p.key, hits);
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -1111,9 +1120,10 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    let hot = crate::autotune::is_hot_pipeline(&p.key);
+    if !p.shaders.is_empty() && (p.scene_input || hot || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY });
+        start(p, if p.scene_input || hot { REQUESTED } else { EARLY });
     }
 }
 

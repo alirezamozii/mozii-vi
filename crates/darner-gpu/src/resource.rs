@@ -6,9 +6,12 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use darner_formats::texture;
 
@@ -179,6 +182,7 @@ pub(crate) fn tex_defrag_on_present(
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
     frame: u64,
 ) -> bool {
+    let _ = crate::residency::notify_present_frame(crate::prof::last_draw_calls(), crate::host::coarse_ms());
     texres::defrag_on_present(host, list, frame)
 }
 
@@ -1341,8 +1345,210 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     let own = pc_format(resource(this).desc.format);
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    if format == 26 && (own == 10 || own == 2 || target_format(own) == 10 || target_format(own) == 2) {
+        return Some(26);
+    }
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
+}
+
+/// (`DARNER_PACK_HDR_RT=1`): converts eligible non-alpha transient HDR render
+/// targets (`R16G16B16A16_FLOAT` / `R32G32B32A32_FLOAT`) to packed
+/// `DXGI_FORMAT_R11G11B10_FLOAT` (`26`), saving 50–75% RT bandwidth & VRAM.
+pub(crate) fn pack_hdr_rt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_PACK_HDR_RT"))
+}
+
+/// (`DARNER_LAZY_UAV=1`): omits unnecessary `ALLOW_UNORDERED_ACCESS` on RTV/SRV
+/// targets so NVIDIA Ada Delta Color Compression stays enabled, promoting safely
+/// on an unexpected runtime UAV bind and persisting signatures to
+/// `<cache_dir>/uav-promoted.txt`.
+pub(crate) fn lazy_uav_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_LAZY_UAV"))
+}
+
+pub(crate) fn pack_hdr_rt_sig(desc: &ResourceDesc) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in [
+        u64::from(desc.dimension),
+        desc.width,
+        u64::from(desc.height),
+        u64::from(desc.depth_or_array_size),
+        u64::from(desc.mip_levels),
+        u64::from(desc.format),
+        u64::from(desc.flags),
+    ] {
+        h ^= v;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn pack_hdr_rt_format_with(
+    enabled: bool,
+    format: u32,
+    flags: u32,
+    alpha_required: bool,
+) -> u32 {
+    const TARGET_OR_UAV: u32 = 1 | 4;
+    const DEPTH: u32 = 2;
+    const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+    const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+    const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
+    if enabled
+        && !alpha_required
+        && (flags & DEPTH) == 0
+        && (flags & TARGET_OR_UAV) != 0
+        && matches!(format, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT)
+    {
+        DXGI_FORMAT_R11G11B10_FLOAT
+    } else {
+        format
+    }
+}
+
+pub(crate) fn pack_hdr_rt_format(format: u32, flags: u32, alpha_required: bool) -> u32 {
+    pack_hdr_rt_format_with(pack_hdr_rt_on(), format, flags, alpha_required)
+}
+
+static PACK_HDR_ALPHA_NEEDED: std::sync::LazyLock<Mutex<HashSet<u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn record_hdr_alpha_required(sig: u64) {
+    PACK_HDR_ALPHA_NEEDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(sig);
+}
+
+pub(crate) fn is_hdr_alpha_required(sig: u64) -> bool {
+    PACK_HDR_ALPHA_NEEDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&sig)
+}
+
+pub(crate) fn uav_promotion_sig(desc: &ResourceDesc) -> u64 {
+    pack_hdr_rt_sig(desc)
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct UavPromotionCache {
+    promoted: HashSet<u64>,
+    cache_path: Option<PathBuf>,
+}
+
+impl UavPromotionCache {
+    pub(crate) fn with_cache_path(cache_path: Option<PathBuf>) -> Self {
+        let mut cache = Self {
+            promoted: HashSet::new(),
+            cache_path,
+        };
+        if let Some(path) = cache.cache_path.clone() {
+            cache.load(&path);
+        }
+        cache
+    }
+
+    fn load(&mut self, path: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim().trim_start_matches("0x");
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(sig) = u64::from_str_radix(trimmed, 16) {
+                self.promoted.insert(sig);
+            }
+        }
+    }
+
+    pub(crate) fn is_promoted(&self, sig: u64) -> bool {
+        self.promoted.contains(&sig)
+    }
+
+    pub(crate) fn mark_promoted(&mut self, sig: u64) -> bool {
+        if !self.promoted.insert(sig) {
+            return false;
+        }
+        if let Some(path) = &self.cache_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{sig:#018x}");
+            }
+        }
+        true
+    }
+}
+
+static UAV_PROMOTION_CACHE: std::sync::LazyLock<Mutex<UavPromotionCache>> =
+    std::sync::LazyLock::new(|| {
+        let path = crate::autotune::cache_dir().map(|d| d.join("uav-promoted.txt"));
+        Mutex::new(UavPromotionCache::with_cache_path(path))
+    });
+
+/// Promotes a lazy-UAV host texture at runtime when an unexpected UAV bind
+/// arrives, persists its signature to `<cache_dir>/uav-promoted.txt`, and
+/// swaps in a UAV-capable host copy while retiring the previous one cleanly.
+#[cfg(windows)]
+pub(crate) fn promote_uav_on_bind<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || (r.desc.flags & 2) != 0 {
+        return None;
+    }
+    let sig = uav_promotion_sig(&r.desc);
+    UAV_PROMOTION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mark_promoted(sig);
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (old_host, old_twin) = made.as_ref()?;
+    // SAFETY: live D3D12 resource inside `HostTexture`.
+    if (unsafe { old_host.texture.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0 {
+        // SAFETY: `HostTexture` remains alive under lock/retirement rules as in `host_resource_for_upload`.
+        return Some(unsafe { &*std::ptr::from_ref(&old_host.texture) });
+    }
+    let mut promoted_desc = r.desc;
+    promoted_desc.flags |= 4;
+    let clear = r
+        .host
+        .clear
+        .as_ref()
+        .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+    let created = host_texture_as(&promoted_desc, r.host.state, clear, false, None)?;
+    let (new_res, _) = created;
+    let mut new_host = std::sync::Arc::new(HostTexture::new(new_res, r.host.state));
+    if let Some(new_mut) = std::sync::Arc::get_mut(&mut new_host) {
+        new_mut.filled = old_host.filled;
+        new_mut.base = old_host.base;
+    }
+    let twin = old_twin.clone();
+    let prev = made.replace((new_host, twin));
+    if let Some((prev_host, _)) = prev {
+        crate::host::retire(prev_host);
+    }
+    tracing::info!(
+        resource = ?this,
+        sig = format_args!("{sig:#018x}"),
+        width = r.desc.width,
+        height = r.desc.height,
+        "lazy UAV promotion triggered at runtime bind (saved to uav-promoted.txt)"
+    );
+    let (cur, _) = made.as_ref()?;
+    // SAFETY: newly installed `HostTexture` in `r.host.made`.
+    Some(unsafe { &*std::ptr::from_ref(&cur.texture) })
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -7174,6 +7380,22 @@ fn try_host_texture(
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
     }
+    // (`DARNER_LAZY_UAV=1`): strip `ALLOW_UNORDERED_ACCESS` on RTV/SRV targets
+    // not present in `<cache_dir>/uav-promoted.txt` so NVIDIA Ada DCC stays on.
+    if lazy_uav_on() && (d.flags & UNORDERED) != 0 && (d.flags & TARGET) != 0 {
+        let uav_sig = uav_promotion_sig(desc);
+        let known_promoted = UAV_PROMOTION_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_promoted(uav_sig);
+        if !known_promoted {
+            d.flags &= !UNORDERED;
+        }
+    }
+    // (`DARNER_PACK_HDR_RT=1`): pack eligible non-alpha FP16/FP32 HDR RTs to R11G11B10_FLOAT.
+    let hdr_sig = pack_hdr_rt_sig(desc);
+    let orig_host_fmt = d.format;
+    d.format = pack_hdr_rt_format(d.format, d.flags, is_hdr_alpha_required(hdr_sig));
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -7182,6 +7404,9 @@ fn try_host_texture(
         value[0] = pc_format(value[0]);
         if d.flags & (TARGET | UNORDERED) != 0 {
             value[0] = target_format(value[0]);
+        }
+        if d.format != orig_host_fmt {
+            value[0] = d.format;
         }
         value
     });
@@ -11905,5 +12130,36 @@ mod alias_share_tests {
         assert!(!super::plausible_object(0xc000_0002_58a9_8ace));
         assert!(!super::plausible_object(0x0000_0258_aae7_2b04));
         assert!(super::plausible_object(0x0000_0258_aae7_2b00));
+    }
+
+    #[test]
+    fn hdr_rt_packing_downgrades_non_alpha_targets_and_falls_back_when_alpha_needed() {
+        assert_eq!(super::pack_hdr_rt_format_with(true, 10, TARGET, false), 26);
+        assert_eq!(super::pack_hdr_rt_format_with(true, 2, TARGET | UNORDERED, false), 26);
+        // Alpha-requiring pass keeps full precision; depth buffers untouched; disabled keeps 10.
+        assert_eq!(super::pack_hdr_rt_format_with(true, 10, TARGET, true), 10);
+        assert_eq!(super::pack_hdr_rt_format_with(true, 10, 2, false), 10);
+        assert_eq!(super::pack_hdr_rt_format_with(false, 10, TARGET, false), 10);
+        // Alpha requirement tracker records per-signature fallback.
+        let sig = super::pack_hdr_rt_sig(&desc(10, TARGET));
+        super::record_hdr_alpha_required(sig);
+        assert!(super::is_hdr_alpha_required(sig));
+    }
+
+    #[test]
+    fn lazy_uav_promotion_cache_persists_signatures() {
+        let dir = std::env::temp_dir().join(format!("darner-uav-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("uav-promoted.txt");
+        let sig = super::uav_promotion_sig(&desc(28, TARGET | UNORDERED));
+        {
+            let mut cache = super::UavPromotionCache::with_cache_path(Some(file.clone()));
+            assert!(!cache.is_promoted(sig));
+            assert!(cache.mark_promoted(sig));
+            assert!(cache.is_promoted(sig));
+        }
+        let reloaded = super::UavPromotionCache::with_cache_path(Some(file.clone()));
+        assert!(reloaded.is_promoted(sig));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

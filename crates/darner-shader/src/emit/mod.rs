@@ -147,7 +147,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, NVAPI_EXT_UAV_SLOT, NVAPI_EXT_UAV_SPACE, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -367,6 +367,8 @@ pub struct RayQueries {
     pub lifted: [u16; 2],
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
+    /// Whether this shader declared NVAPI SER fake UAV bindings (`DARNER_HW_RT_SER=1`).
+    pub nvapi_ser: bool,
 }
 
 impl RayQueries {
@@ -379,6 +381,59 @@ impl RayQueries {
     pub fn lifted(&self) -> u32 {
         u32::from(self.lifted[0]) + u32::from(self.lifted[1])
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`shader_fp16`], for its thread only.
+    pub(crate) static TEST_SHADER_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`zero_dirty_marks`], for its thread only.
+    pub(crate) static TEST_ZERO_DIRTY_MARKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`hw_rt_ser`], for its thread only.
+    pub(crate) static TEST_HW_RT_SER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_SHADER_FP16=1` (off by default): lowers GFX10 16-bit floating-point
+/// instructions (`v_*_f16`, `v_pk_*_f16`) to native SM 6.2 `half` bitcode types
+/// (`ShaderFlags::NATIVE_LOW_PRECISION`, SFI0 `0x0080_0000`) for 2x Ada FP16 ALU
+/// throughput. Part of the translation: the shader cache keys on it.
+pub fn shader_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADER_FP16.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_SHADER_FP16").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_ZERO_DIRTY_MARKS=1` (off by default): skips emitting runtime
+/// `InterlockedOr` `SLOT_SAMPLED` atomics for texture heap slots proven
+/// statically read-only across the program. Part of the translation.
+pub fn zero_dirty_marks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ZERO_DIRTY_MARKS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_ZERO_DIRTY_MARKS").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_HW_RT_SER=1` (off by default): declares NVAPI fake-UAV (`u0,
+/// space2147420894`) Shader Execution Reordering hints after inline `RayQuery`
+/// hit commit before shading. Part of the translation.
+pub fn hw_rt_ser() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_SER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_SER").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_SHADER_REMAT=1` (off by default): runs the high-VGPR-pressure
+/// cross-block rematerialization pass in `bitcode::opt`.
+pub fn remat_enabled() -> bool {
+    bitcode::opt::remat_env_enabled()
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -644,6 +699,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(shader_fp16()));
+    out.push(u8::from(zero_dirty_marks()));
+    out.push(u8::from(hw_rt_ser()));
+    out.push(u8::from(remat_enabled()));
     out
 }
 
@@ -2185,7 +2244,11 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
-        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
+        ray_queries: RayQueries {
+            tlas_srvs: l.tlas_srvs,
+            nvapi_ser: l.nvapi_ser,
+            ..l.ray_queries
+        },
     };
     Ok((shader, wave_size))
 }

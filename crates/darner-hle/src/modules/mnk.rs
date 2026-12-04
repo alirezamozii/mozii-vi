@@ -58,6 +58,95 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     }
     true
 }
+
+/// `DARNER_RAW_MOUSE=1`: bypasses cursor-recenter warping and reads 1:1
+/// hardware mouse deltas via `WM_INPUT` (`RegisterRawInputDevices` /
+/// `GetRawInputData`) with selectable response curves.
+pub(crate) fn raw_mouse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_RAW_MOUSE").is_some_and(|v| v == "1"))
+}
+
+/// Camera response curve profile for `DARNER_RAW_MOUSE=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AimProfile {
+    OnFoot,
+    Ads,
+    Driving,
+}
+
+impl AimProfile {
+    pub(crate) fn from_inputs(lt: f32, driving_hint: bool) -> Self {
+        if driving_hint {
+            Self::Driving
+        } else if lt > 0.35 {
+            Self::Ads
+        } else {
+            Self::OnFoot
+        }
+    }
+
+    pub(crate) const fn scale_and_gamma(self) -> (f32, f32) {
+        match self {
+            Self::OnFoot => (1.0, 1.0),
+            Self::Ads => (0.62, 1.15),
+            Self::Driving => (0.78, 1.05),
+        }
+    }
+}
+
+/// Lock-free atomic accumulator for `WM_INPUT` raw mouse deltas.
+static RAW_DX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static RAW_DY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Feeds raw mouse counts from `WM_INPUT` into the atomic accumulator.
+pub(crate) fn push_raw_mouse_delta(dx: i32, dy: i32) {
+    if dx != 0 {
+        RAW_DX.fetch_add(dx, Relaxed);
+    }
+    if dy != 0 {
+        RAW_DY.fetch_add(dy, Relaxed);
+    }
+}
+
+/// Drains accumulated raw mouse counts since the previous poll.
+pub(crate) fn take_raw_mouse_delta() -> [i32; 2] {
+    [RAW_DX.swap(0, Relaxed), RAW_DY.swap(0, Relaxed)]
+}
+
+/// Registers `hwnd` for raw HID mouse (`UsagePage=1, Usage=2`) messages when
+/// `DARNER_RAW_MOUSE=1`. Safe to call once per window; returns `true` on success.
+pub(crate) fn register_raw_mouse(hwnd: HWND) -> bool {
+    if !raw_mouse_enabled() || hwnd.is_null() {
+        return false;
+    }
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    let dev = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: 0,
+        hwndTarget: hwnd,
+    };
+    // SAFETY: valid single RAWINPUTDEVICE struct and struct byte size.
+    unsafe { RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+/// Maps 1:1 raw mouse delta counts to a normalized controller right-stick
+/// vector using the active [`AimProfile`] without artificial dead-zone drift.
+pub(crate) fn apply_raw_curve(delta: [i32; 2], sensitivity: f32, profile: AimProfile) -> [f32; 2] {
+    if delta == [0, 0] || !sensitivity.is_finite() || sensitivity <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let (scale, gamma) = profile.scale_and_gamma();
+    let vx = (delta[0] as f32) * sensitivity * scale * 0.028;
+    let vy = -(delta[1] as f32) * sensitivity * scale * 0.028;
+    let mag = vx.hypot(vy);
+    if mag <= 1e-4 {
+        return [0.0, 0.0];
+    }
+    let shaped = mag.min(1.0).powf(gamma);
+    [vx / mag * shaped, vy / mag * shaped]
+}
 const BUTTONS: &[(&str, u32)] = &[
     ("A", A),
     ("B", B),
@@ -480,7 +569,24 @@ pub(super) fn sample() -> Option<PadState> {
     let elapsed = m
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
-    if elapsed >= Duration::from_millis(8) {
+    if raw_mouse_enabled() {
+        let raw_delta = take_raw_mouse_delta();
+        if raw_delta != [0, 0] {
+            let profile = AimProfile::from_inputs(0.0, false);
+            m.stick = apply_raw_curve(raw_delta, b.sensitivity, profile);
+            m.last = Some(now);
+        } else if elapsed >= Duration::from_millis(8) {
+            let displacement = recenter(hwnd, m.centered);
+            let delta = if m.centered {
+                displacement.unwrap_or_default()
+            } else {
+                [0, 0]
+            };
+            m.centered = displacement.is_some();
+            m.update_look(delta, now, elapsed, b.sensitivity);
+            m.last = Some(now);
+        }
+    } else if elapsed >= Duration::from_millis(8) {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered {
             displacement.unwrap_or_default()
@@ -653,5 +759,22 @@ DpadDown = wheeldown",
         let mut w = Wheel::default();
         w.scroll(120 * 100);
         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+    }
+
+    #[test]
+    fn raw_mouse_accumulator_and_aim_curves_behave_deterministically() {
+        let _ = take_raw_mouse_delta();
+        push_raw_mouse_delta(10, -5);
+        push_raw_mouse_delta(4, 2);
+        assert_eq!(take_raw_mouse_delta(), [14, -3]);
+        assert_eq!(take_raw_mouse_delta(), [0, 0]);
+
+        let foot = apply_raw_curve([12, 0], 1.0, AimProfile::OnFoot);
+        let ads = apply_raw_curve([12, 0], 1.0, AimProfile::Ads);
+        assert!(foot[0] > ads[0] && ads[0] > 0.0);
+        assert_eq!(foot[1], 0.0);
+        assert_eq!(apply_raw_curve([0, 0], 1.0, AimProfile::OnFoot), [0.0, 0.0]);
+        assert_eq!(AimProfile::from_inputs(0.8, false), AimProfile::Ads);
+        assert_eq!(AimProfile::from_inputs(0.0, true), AimProfile::Driving);
     }
 }

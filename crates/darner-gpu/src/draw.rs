@@ -701,6 +701,10 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    /// Last adaptive shading rate applied by [`crate::autotune`] when the title
+    /// did not set `shading_rate` (`0` = `1x1`).
+    adaptive_vrs_rate: u32,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -792,7 +796,16 @@ pub(crate) struct State {
     pub(crate) root_binds: [u64; 2],
     /// `DARNER_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
+    /// Bitmask of fixed-function host state already confirmed current on `host_list`.
+    host_state_valid: u32,
 }
+
+const VALID_TOPOLOGY: u32 = 1 << 0;
+const VALID_VIEWPORTS: u32 = 1 << 1;
+const VALID_BLEND: u32 = 1 << 2;
+const VALID_STENCIL: u32 = 1 << 3;
+const VALID_DEPTH_BOUNDS: u32 = 1 << 4;
+const VALID_SHADING_RATE: u32 = 1 << 5;
 
 impl Drop for State {
     fn drop(&mut self) {
@@ -1830,6 +1843,8 @@ impl BoundTargets {
         });
         // SAFETY: an open list and descriptors that still name the original attachments.
         unsafe {
+            let _pix = crate::prof::pix(&list.list, crate::prof::ZoneKind::RenderPass, "Pass:OMSetRenderTargets");
+            crate::host::tag_pass(&list.list, "OMSetRenderTargets", self.pipeline);
             list.list.OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
@@ -2199,6 +2214,8 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        self.shading_rate = None;
+        self.adaptive_vrs_rate = 0;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2216,6 +2233,7 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.host_state_valid = 0;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2244,6 +2262,8 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        self.shading_rate = None;
+        self.adaptive_vrs_rate = 0;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2253,13 +2273,18 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_state_valid = 0;
     }
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if (self.host_state_valid & VALID_TOPOLOGY) != 0 && self.topology_set && self.topology == topology {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
+        self.host_state_valid |= VALID_TOPOLOGY;
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2301,6 +2326,7 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
+        self.host_state_valid &= !VALID_TOPOLOGY;
         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2503,14 +2529,18 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list only when modified, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         #[cfg(feature = "diagnostics")]
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if (self.host_state_valid & VALID_VIEWPORTS) != 0 && self.viewports.as_slice() == viewports {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.host_state_valid |= VALID_VIEWPORTS;
         crate::draw::viewports(list, viewports);
     }
 
@@ -2518,11 +2548,14 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if rects.is_empty() {
+            if self.host_scissors.is_empty() {
+                return;
+            }
             self.host_scissors.clear();
             crate::draw::scissors(list, rects);
             return;
         }
-        self.sync_scissors(list, true);
+        self.sync_scissors(list, false);
     }
 
     /// Sends `self.scissors` to `list`, clamped to `self.target_bounds` when a
@@ -2551,18 +2584,54 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
+        let next = factor.copied();
+        if (self.host_state_valid & VALID_BLEND) != 0 && self.blend == next {
+            return;
+        }
+        self.blend = next;
+        self.host_state_valid |= VALID_BLEND;
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if (self.host_state_valid & VALID_STENCIL) != 0 && self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
+        self.host_state_valid |= VALID_STENCIL;
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
+        let next = [min, max];
+        if (self.host_state_valid & VALID_DEPTH_BOUNDS) != 0 && self.depth_bounds == Some(next) {
+            return;
+        }
+        self.depth_bounds = Some(next);
+        self.host_state_valid |= VALID_DEPTH_BOUNDS;
         crate::draw::depth_bounds(list, min, max);
+    }
+
+    pub(crate) fn set_shading_rate(
+        &mut self,
+        list: &HostList,
+        rate: u32,
+        combiners: Option<[u32; 2]>,
+    ) -> bool {
+        if (self.host_state_valid & VALID_SHADING_RATE) != 0
+            && self.shading_rate == Some((rate, combiners))
+            && self.adaptive_vrs_rate == 0
+        {
+            return true;
+        }
+        if crate::draw::shading_rate(list, rate, combiners) {
+            self.shading_rate = Some((rate, combiners));
+            self.adaptive_vrs_rate = 0;
+            self.host_state_valid |= VALID_SHADING_RATE;
+            true
+        } else {
+            false
+        }
     }
 
     /// Restore guest bindings after a list cut or an internal depth pass.
@@ -2575,6 +2644,7 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_state_valid = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2583,19 +2653,28 @@ impl State {
             targets.restore(list, host);
         }
         if !self.viewports.is_empty() {
+            self.host_state_valid |= VALID_VIEWPORTS;
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() && self.host_scissors.is_empty() {
             self.sync_scissors(list, true);
         }
         if let Some(factor) = self.blend {
+            self.host_state_valid |= VALID_BLEND;
             crate::draw::blend_factor(list, Some(&factor));
         }
         if let Some(reference) = self.stencil {
+            self.host_state_valid |= VALID_STENCIL;
             crate::draw::stencil_ref(list, reference);
         }
         if let Some([min, max]) = self.depth_bounds {
+            self.host_state_valid |= VALID_DEPTH_BOUNDS;
             crate::draw::depth_bounds(list, min, max);
+        }
+        self.adaptive_vrs_rate = 0;
+        if let Some((rate, combiners)) = self.shading_rate {
+            self.host_state_valid |= VALID_SHADING_RATE;
+            crate::draw::shading_rate(list, rate, combiners);
         }
     }
 
@@ -2881,6 +2960,18 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        if self.shading_rate.is_none() {
+            let desired = if self.depth != 0 {
+                crate::autotune::adaptive_vrs_rate()
+            } else {
+                0
+            };
+            if desired != self.adaptive_vrs_rate
+                && crate::draw::shading_rate(list, desired, None)
+            {
+                self.adaptive_vrs_rate = desired;
+            }
+        }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2985,6 +3076,7 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
+            self.adaptive_vrs_rate = 0;
         }
     }
 
@@ -3370,6 +3462,11 @@ impl State {
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
+            }
+            if let Some(param) = stage.nvapi_ser_param {
+                // NVAPI intercepts `(u0, space2147420894)` at PSO creation and never
+                // dereferences the bound GPU VA; setting 0 satisfies D3D12 root binding.
+                self.root_arg(l, compute, param, crate::root_args::Kind::Uav, 0);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.roots", &mut mark);
@@ -5437,6 +5534,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        crate::prof::record_draw_call();
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -6210,6 +6308,7 @@ impl State {
 
     /// Records the three group counts supplied by the command list.
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) {
+        crate::prof::record_draw_call();
         self.window = None;
         let grid = direct_mesh_grid(groups);
         if grid.map(|(dims, _)| dims) != Some(groups) {
@@ -6231,6 +6330,7 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
+                    self.sync_vrs_for_draw(list);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -6969,6 +7069,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        crate::prof::record_draw_call();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -7000,6 +7101,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            self.sync_vrs_for_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7170,6 +7272,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        crate::prof::record_draw_call();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -7186,6 +7289,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            self.sync_vrs_for_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7205,6 +7309,25 @@ impl State {
 }
 
 impl State {
+    /// Applies the VRS Tier 2 motion/luminance screen-space mask on 3D draws
+    /// (`self.depth != 0`) and forces 1x1 full-rate shading on UI/HUD/overlay
+    /// draws (`self.depth == 0`) when `DARNER_VRS_MASK=1`.
+    fn sync_vrs_for_draw(&self, list: &HostList) {
+        if !crate::vrs_mask::requested() {
+            return;
+        }
+        if self.depth != 0 {
+            let (w, h) = self
+                .viewports
+                .first()
+                .map(|vp| (vp.Width.max(1.0) as u32, vp.Height.max(1.0) as u32))
+                .unwrap_or((1920, 1080));
+            crate::vrs_mask::bind_for_3d_draw(list, w, h);
+        } else {
+            crate::vrs_mask::clear_for_ui_or_present(&list.list);
+        }
+    }
+
     fn finish_depth_writes(&mut self, list: &HostList) {
         if list.twins_written() {
             self.replay(list);
@@ -8751,6 +8874,94 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Whether `RSSetShadingRate` is forwarded to hardware Variable-Rate Shading
+/// (`DARNER_VRS`, on by default; set `DARNER_VRS=0` to force full-rate 1x1 shading).
+pub(crate) fn vrs_enabled() -> bool {
+    crate::toggled!("DARNER_VRS")
+}
+
+/// Validates and clamps a console `RSSetShadingRate` request against host VRS
+/// capabilities (`tier`: 0 = unsupported, 1 = per-draw, 2 = tier 2;
+/// `additional`: `AdditionalShadingRatesSupported` for 2x4 / 4x2 / 4x4).
+/// Returns `None` if VRS is unsupported or the rate/combiner enum is unknown.
+pub(crate) fn sanitize_shading_rate(
+    rate: u32,
+    combiners: Option<[u32; 2]>,
+    tier: u32,
+    additional: bool,
+) -> Option<(u32, Option<[u32; 2]>)> {
+    if tier == 0 {
+        return None;
+    }
+    let host_rate = match rate {
+        // 1x1, 1x2, 2x1, 2x2: always supported on VRS Tier 1 and Tier 2.
+        0x0 | 0x1 | 0x4 | 0x5 => rate,
+        // 2x4, 4x2, 4x4: optional additional coarse rates; fall back to 2x2 when absent.
+        0x6 | 0x9 | 0xa => {
+            if additional {
+                rate
+            } else {
+                0x5
+            }
+        }
+        _ => return None,
+    };
+    let host_combiners = if tier < 2 {
+        // Tier 1 requires `pCombiners == NULL` (base shading rate only).
+        None
+    } else if let Some([a, b]) = combiners {
+        // `D3D12_SHADING_RATE_COMBINER`: PASSTHROUGH(0)..=SUM(4).
+        if a <= 4 && b <= 4 {
+            Some([a, b])
+        } else {
+            return None;
+        }
+    } else {
+        None
+    };
+    Some((host_rate, host_combiners))
+}
+
+/// Applies `RSSetShadingRate` on `list` through `ID3D12GraphicsCommandList5`
+/// when `DARNER_VRS` is enabled and the host adapter supports it.
+pub(crate) fn shading_rate(list: &HostList, rate: u32, combiners: Option<[u32; 2]>) -> bool {
+    if !vrs_enabled() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let (tier, additional) = host.vrs_caps();
+    let Some((host_rate, host_combiners)) =
+        sanitize_shading_rate(rate, combiners, tier, additional)
+    else {
+        return false;
+    };
+    let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() else {
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE {host_rate:#x} {host_combiners:?}")
+    });
+    let d3d_combiners = host_combiners.map(|[a, b]| {
+        [
+            D3D12_SHADING_RATE_COMBINER(a as i32),
+            D3D12_SHADING_RATE_COMBINER(b as i32),
+        ]
+    });
+    // SAFETY: an open command list on a device whose VRS tier and supported coarse
+    // rates were verified above; `d3d_combiners`, when `Some`, points to two valid
+    // `D3D12_SHADING_RATE_COMBINER` values for the duration of the call.
+    unsafe {
+        l5.RSSetShadingRate(
+            D3D12_SHADING_RATE(host_rate as i32),
+            d3d_combiners.as_ref().map(|c| c.as_ptr()),
+        );
+    }
+    true
+}
+
 /// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
 /// of the pass over textures picked by index took ([`texspk_pass_ms`]).
 static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -8845,7 +9056,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedTables, staging_budget_per_frame};
+    use super::{SharedTables, sanitize_shading_rate, staging_budget_per_frame};
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {
@@ -10508,5 +10719,31 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn shading_rate_sanitization_respects_vrs_tier_and_additional_rates() {
+        // Unsupported adapter declines every rate.
+        assert_eq!(sanitize_shading_rate(0x5, Some([0, 0]), 0, false), None);
+        // Tier 1 strips combiners and degrades 2x4/4x2/4x4 to 2x2 when additional rates are absent.
+        assert_eq!(sanitize_shading_rate(0x5, Some([1, 2]), 1, false), Some((0x5, None)));
+        assert_eq!(sanitize_shading_rate(0xa, Some([0, 0]), 1, false), Some((0x5, None)));
+        // Tier 2 with additional rates forwards 4x4 and valid combiners unchanged.
+        assert_eq!(
+            sanitize_shading_rate(0xa, Some([1, 3]), 2, true),
+            Some((0xa, Some([1, 3])))
+        );
+        // Unknown rates and out-of-range combiners are rejected safely.
+        assert_eq!(sanitize_shading_rate(0x3, None, 2, true), None);
+        assert_eq!(sanitize_shading_rate(0x5, Some([5, 0]), 2, true), None);
+    }
+
+    #[test]
+    fn dirty_state_bitmask_clears_only_on_reset_or_replay() {
+        let mut s = State::default();
+        s.host_state_valid = VALID_TOPOLOGY | VALID_VIEWPORTS | VALID_STENCIL;
+        assert_ne!(s.host_state_valid & VALID_VIEWPORTS, 0);
+        s.clear_state(std::ptr::null());
+        assert_eq!(s.host_state_valid, 0);
     }
 }

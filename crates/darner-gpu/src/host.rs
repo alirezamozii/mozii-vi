@@ -88,29 +88,6 @@ unsafe impl Sync for Host {}
 /// texture (a device hang).
 const RETIRED_SHARDS: usize = 16;
 
-/// Whether the card called `name` cannot use Resizable BAR at all, so turning it on in the BIOS
-/// does nothing (#82): NVIDIA before the RTX 30 series (GTX, RTX 20, TITAN, older Quadro) and
-/// AMD before the RX 6000 series. Unknown names count as able.
-fn no_resizable_bar(name: &str) -> bool {
-    let n = name.to_ascii_uppercase();
-    let nvidia_old = n.contains("GTX")
-        || n.contains("RTX 20")
-        || n.contains("TITAN")
-        || n.contains("QUADRO");
-    let amd_old = n.contains("RX 5") || n.contains("RX 4") || n.contains("VEGA") || n.contains("RADEON VII");
-    nvidia_old || amd_old
-}
-
-#[cfg(test)]
-#[test]
-fn resizable_bar_by_card_name() {
-    for old in ["NVIDIA GeForce RTX 2070 SUPER", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA TITAN RTX", "AMD Radeon RX 5700 XT", "Radeon RX 580", "AMD Radeon RX Vega 64"] {
-        assert!(no_resizable_bar(old), "{old}");
-    }
-    for able in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 4090", "AMD Radeon RX 6700 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 9070 XT", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA RTX A4000"] {
-        assert!(!no_resizable_bar(able), "{able}");
-    }
-}
 static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
     [const { Mutex::new(RetirementQueue::new()) }; RETIRED_SHARDS];
 
@@ -202,732 +179,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// kept free for others) is under 88 % of its budget, else enough to come
 /// down to 85 %. `DARNER_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
 /// all that are idle; `=1`: that rule with its two longer times.
-///
-/// (By those times everything idle for 2.5 s went from 75 % of the budget
-/// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
-/// 80 %, of which 13,000 were made and uploaded again.)
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    vram_keep_below(budget, used, budget / 100 * 90)
-}
-
-/// [`vram_keep`] around the texture queue's line `line` (`crate::resource::room_line`)
-/// instead of 90 % of the budget: none go while `used` is 2 % of the budget
-/// under it or more, those idle 5 s go down to 5 % under it while it is
-/// under 5 % over it, those idle 1.5 s above that. (At a line of 90 %: 88,
-/// 85 and 95 %, as [`vram_keep`] was.)
-pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 1_500;
-    if budget == 0 {
-        return (IDLE_MS, u64::MAX);
-    }
-    let step = budget / 100;
-    let aim = line.saturating_sub(5 * step);
-    if used < line.saturating_sub(2 * step) {
-        (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
-        (IDLE_MS, used.saturating_sub(aim))
-    } else {
-        (SHORT_MS, used.saturating_sub(aim))
-    }
-}
-
-/// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
-/// scaled down under VRAM pressure. Never returns less than 1,000 ms so
-/// handles not yet recorded into a list or slot remain protected.
-///
-/// With room on the card nothing has to go: in session play-1125-0127 88,000
-/// of them (31 GB) went after 5 s with 7 GB of the card free, and 24,700
-/// (12 GB) had to be made and uploaded again.
-/// `DARNER_TEXTURE_KEEP=0`: 5 s there too, as before.
-pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var_os("DARNER_TEXTURE_KEEP").is_none_or(|v| v != "0"));
-    vram_idle_for(video_memory, keep)
-}
-
-fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
-    const KEPT_MS: u64 = 600_000;
-    const LONG_MS: u64 = 30_000;
-    const NORMAL_MS: u64 = 5_000;
-    const MODERATE_MS: u64 = 2_500;
-    const HIGH_MS: u64 = 1_000;
-    let Some([budget, used, ..]) = video_memory else {
-        return NORMAL_MS;
-    };
-    if budget == 0 {
-        return NORMAL_MS;
-    }
-    let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
-        HIGH_MS
-    } else if used_pct >= 75 {
-        MODERATE_MS
-    } else if !keep {
-        NORMAL_MS
-    } else if used_pct >= 68 {
-        LONG_MS
-    } else {
-        KEPT_MS
-    }
-}
-
-/// Whether new memory is made resident, and waited for, before anything can
-/// name it (on by default; `DARNER_WAIT_RESIDENT=0`: as before). A heap or
-/// resource of the default kind is resident once it is made, but its
-/// mapping into the card's address space is work of the system's that runs
-/// later: only lists sent after it wait for it. Lists sent before run on,
-/// and read our descriptor heaps as they are: a slot that shows a texture
-/// in a new block is a page fault for them until the block is mapped. The
-/// device losses of the night of 2026-11-25 were that (run n08: the fault
-/// lay in a texture made in the same tenth of a second, in a new block).
-fn wait_resident() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_WAIT_RESIDENT").is_none_or(|v| v != "0"))
-}
-
-/// Whether plain buffers are waited for as well ([`wait_resident`]).
-/// `DARNER_WAIT_RESIDENT=textures` waits for texture blocks and textures
-/// only: the device losses above lay in texture blocks, and the waits for
-/// buffers are most of them (an RTX 4090 run: 59,000 waits, 18.1 s, the
-/// longest 1.2 s; on an RTX 3080, 212,000 waits, 60.8 s, Belobug issue #346).
-fn wait_resident_buffers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures"))
-}
-
-/// The flag memory is made with that [`resident`] waits for.
-pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
-}
-
-/// [`not_resident`], [`resident`] and [`mapped`] for a plain buffer
-/// ([`wait_resident_buffers`]).
-pub(crate) fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
-}
-
-pub(crate) fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
-}
-
-pub(crate) fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    if wait_resident_buffers() { mapped(device) } else { Ok(()) }
-}
-
-struct MappedBarrier<S> {
-    needed: std::sync::atomic::AtomicU64,
-    done: std::sync::atomic::AtomicU64,
-    state: Mutex<S>,
-}
-
-impl<S> MappedBarrier<S> {
-    const fn new(state: S) -> Self {
-        Self {
-            needed: std::sync::atomic::AtomicU64::new(0),
-            done: std::sync::atomic::AtomicU64::new(0),
-            state: Mutex::new(state),
-        }
-    }
-
-    fn wait<E>(&self, flush: impl FnOnce(&mut S) -> Result<(), E>) -> Result<bool, E> {
-        let ticket = self.needed.fetch_add(1, Ordering::AcqRel) + 1;
-        if self.done.load(Ordering::Acquire) >= ticket {
-            return Ok(false);
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.done.load(Ordering::Acquire) >= ticket {
-            return Ok(false);
-        }
-        let covered = self.needed.load(Ordering::Acquire);
-        flush(&mut state)?;
-        self.done.store(covered, Ordering::Release);
-        Ok(true)
-    }
-}
-
-/// How much new memory is made without zeros (`DARNER_NOT_ZEROED`, default
-/// 0: all of it zeroed). 1: texture blocks and committed textures the title
-/// fills, whose every texel is uploaded before anything reads it. 2: render
-/// targets and depth buffers too, which the title clears before use. Never
-/// unordered-access textures or buffers. The system zeroes memory it hands
-/// to a process unless it was that process's own before; in a play
-/// run of 2026-11-27 making new memory resident took 2.4 s of the first
-/// world frame (29k calls, 23.9 s over the run).
-fn zero_level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("DARNER_NOT_ZEROED").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-/// [`not_resident`], plus not zeroed for memory of `level` (see
-/// [`zero_level`]: 1 title-filled textures and their blocks, 2 targets and
-/// depth).
-pub(crate) fn fresh(level: u8) -> D3D12_HEAP_FLAGS {
-    if level != 0 && zero_level() >= level {
-        not_resident() | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
-    } else {
-        not_resident()
-    }
-}
-
-/// A queue of its own that new memory is waited for with ([`mapped`]).
-struct Aside {
-    queue: ID3D12CommandQueue,
-    list: ID3D12CommandList,
-    fence: ID3D12Fence,
-    event: windows::Win32::Foundation::HANDLE,
-    value: u64,
-    _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
-}
-// SAFETY: D3D12 objects are free-threaded, the event is waited on by one
-// thread at a time (the lock).
-unsafe impl Send for Aside {}
-
-static ASIDE: MappedBarrier<Option<Aside>> = MappedBarrier::new(None);
-
-/// New memory of the card is mapped into its address space when this
-/// returns: a copy of a few bytes is sent to a queue of ours after the
-/// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some. Concurrent callers coalesce onto
-/// a single queue flush that starts after all of them arrived.
-pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    if !wait_resident() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let flushed = ASIDE.wait(|aside| -> windows::core::Result<()> {
-        // SAFETY: plain object creation; the objects the list names are kept.
-        unsafe {
-            if aside.is_none() {
-                let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                    let mut made: Option<ID3D12Resource> = None;
-                    device.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Width: 256,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                            ..Default::default()
-                        },
-                        state,
-                        None,
-                        &mut made,
-                    )?;
-                    made.ok_or_else(windows::core::Error::empty)
-                };
-                let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-                let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    ..Default::default()
-                })?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-                list.CopyBufferRegion(&to, 0, &from, 0, 16);
-                list.Close()?;
-                *aside = Some(Aside {
-                    queue,
-                    list: list.cast()?,
-                    fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                    event: CreateEventW(None, false, false, None)?,
-                    value: 0,
-                    _keep: (allocator, [from, to]),
-                });
-            }
-            let Some(a) = aside.as_mut() else { return Ok(()) };
-            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-            a.value += 1;
-            a.queue.Signal(&a.fence, a.value)?;
-            if a.fence.GetCompletedValue() < a.value {
-                a.fence.SetEventOnCompletion(a.value, a.event)?;
-                WaitForSingleObject(a.event, INFINITE);
-            }
-            Ok(())
-        }
-    })?;
-    // (The thread that makes lists' memory ahead counts its own.)
-    if reserve::own_wait(true, started) {
-        return Ok(());
-    }
-    if !flushed {
-        MAPPED[3].fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-    let us = started.elapsed().as_micros() as u64;
-    MAPPED[0].fetch_add(1, Ordering::Relaxed);
-    MAPPED[1].fetch_add(us, Ordering::Relaxed);
-    MAPPED[2].fetch_max(us, Ordering::Relaxed);
-    let n = MAPPED[0].load(Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
-        let coalesced = MAPPED[3].load(Ordering::Relaxed);
-        tracing::info!(
-            "new card memory waited for until it is mapped (DARNER_WAIT_RESIDENT=0: not), since the start: {n} times ({coalesced} coalesced), {:.1} ms, the longest {:.1} ms",
-            MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
-        );
-    }
-    Ok(())
-}
-
-/// Times, microseconds, longest, and coalesced waiters of [`mapped`].
-static MAPPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Runs `f` on the dedicated `COPY` queue under `ASIDE`'s lock, then signals
-/// and waits for completion so GPU page-table updates (`UpdateTileMappings`)
-/// are visible to every queue before returning.
-pub(crate) fn with_copy_queue_sync(
-    device: &ID3D12Device,
-    f: impl FnOnce(&ID3D12CommandQueue),
-) -> windows::core::Result<()> {
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let mut aside = ASIDE.state.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain queue/fence/event initialization and synchronous fence wait.
-    unsafe {
-        if aside.is_none() {
-            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 256,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        ..Default::default()
-                    },
-                    state,
-                    None,
-                    &mut made,
-                )?;
-                made.ok_or_else(windows::core::Error::empty)
-            };
-            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
-            *aside = Some(Aside {
-                queue,
-                list: list.cast()?,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
-                value: 0,
-                _keep: (allocator, [from, to]),
-            });
-        }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        f(&a.queue);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
-    }
-    Ok(())
-}
-
-/// Whether new memory the card writes is given a high residency priority
-/// (`DARNER_RESIDENCY_PRIORITY=1`; off otherwise, all of it normal).
-///
-/// What it does: `D3D12_RESIDENCY_PRIORITY_HIGH` on committed render targets,
-/// depth and unordered-access memory on the card, and on the heaps aliased
-/// render targets are placed in (`DARNER_ALIAS_TARGETS=1`, which is the only
-/// way those heaps exist since upstream 4ffb47bb).
-///
-/// Why: past its DXGI budget Windows moves some of the card's memory into the
-/// PC's, and with every priority normal it moved render targets too, which
-/// every frame reads and writes again. With this, textures the title fills
-/// (normal: blocks and copies of their own) go first and what shaders write
-/// stays.
-///
-/// Measured on an RTX 4060 Ti 8 GB, Ryzen 9 5900X, 64 GB of
-/// RAM, the same places one after the other for 7 to 9 minutes each: 3.4 fps
-/// and 181 ms of GPU a frame off, 14.9 fps and 2.3 ms on. Against
-/// `DARNER_RESIDENCY_HIGH` (#1733), with the clock held: 14.7 against 13.0
-/// fps, GPU 57 against 70 ms. On an RTX 5060 Ti 8 GB with 32 GB of RAM (a
-/// tester): an even median and a lower P99 in three pairs.
-///
-/// Why it is opt-in: on an RTX 4060 Laptop 8 GB with 16 GB of RAM a tester
-/// saw the device removed after a 9 s frame with it on, because what Windows
-/// pages then goes to the PC's memory, which a small PC cannot absorb.
-///
-/// A hint only: nothing reads or writes differently, and a card under its
-/// budget pages nothing.
-fn residency_priority_on() -> bool {
-    let on = crate::asked_for!("DARNER_RESIDENCY_PRIORITY");
-    static SAID: std::sync::Once = std::sync::Once::new();
-    if on {
-        SAID.call_once(|| tracing::info!("DARNER_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
-    }
-    on
-}
-
-/// The residency priority [`residency_priority_on`] gives a resource of
-/// `flags` in a heap of `kind` and memory pool `pool`, if not normal: high
-/// for render targets, depth and unordered access in the card's own memory.
-fn residency_priority(
-    flags: D3D12_RESOURCE_FLAGS,
-    kind: D3D12_HEAP_TYPE,
-    pool: D3D12_MEMORY_POOL,
-) -> Option<D3D12_RESIDENCY_PRIORITY> {
-    let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let on_card = kind == D3D12_HEAP_TYPE_DEFAULT || (kind == D3D12_HEAP_TYPE_CUSTOM && pool == D3D12_MEMORY_POOL_L1);
-    (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
-}
-
-/// Gives new memory its residency priority ([`residency_priority`]): only
-/// committed resources (a heap's pieces share its priority, and blocks of
-/// textures stay normal). Failures change nothing and are not errors.
-fn prioritise(device: &ID3D12Device, object: &impl Interface) {
-    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !residency_priority_on() {
-        return;
-    }
-    let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
-    let mut heap = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a live resource; fails for placed and reserved ones.
-    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
-        return;
-    }
-    // SAFETY: a live resource.
-    let flags = unsafe { resource.GetDesc() }.Flags;
-    let Some(priority) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else { return };
-    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
-        return;
-    };
-    let objects = [Some(pageable)];
-    // SAFETY: one live object and one priority.
-    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
-        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
-    {
-        tracing::info!("render targets, depth and memory shaders write: high residency priority");
-    }
-}
-
-/// [`prioritise`] for a heap that holds render targets only: the physical
-/// chunks behind the aliased render targets (alias_rt.rs, with
-/// `DARNER_ALIAS_TARGETS=1`).
-/// [`prioritise`] gives a priority to committed resources only, so with
-/// target aliasing on, the render targets placed in these heaps kept a
-/// normal one and could be paged out before the textures. The heap's
-/// priority is its pieces', and nothing the title fills
-/// lives in these heaps. Failures change nothing and are not errors.
-pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
-    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !residency_priority_on() {
-        return;
-    }
-    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
-        return;
-    };
-    let objects = [Some(pageable)];
-    let priority = D3D12_RESIDENCY_PRIORITY_HIGH;
-    // SAFETY: one live object and one priority.
-    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
-        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
-    {
-        tracing::info!("aliased render targets' heaps: high residency priority");
-    }
-}
-
-/// New memory (made with [`not_resident`]) is resident when this returns.
-/// It is given its residency priority first ([`prioritise`]).
-pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    prioritise(device, object);
-    if !wait_resident() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let object: ID3D12Pageable = object.cast()?;
-    // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
-    // (The thread that makes lists' memory ahead counts its own.)
-    if reserve::own_wait(false, started) {
-        return made;
-    }
-    let us = started.elapsed().as_micros() as u64;
-    RESIDENT[0].fetch_add(1, Ordering::Relaxed);
-    RESIDENT[1].fetch_add(us, Ordering::Relaxed);
-    RESIDENT[2].fetch_max(us, Ordering::Relaxed);
-    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = RESIDENT[0].load(Ordering::Relaxed);
-    if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
-        SAID.store(n / 1000, Ordering::Relaxed);
-        tracing::info!(
-            "new memory waited for (DARNER_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
-            RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
-        );
-    }
-    made
-}
-
-/// Whether memory of the card that shaders use every frame is made with the
-/// highest residency priority (`DARNER_RESIDENCY_HIGH=1`; off by default):
-/// card buffers (card sides of title buffers and windows, hash buffers) and
-/// render targets, depth, and unordered-access textures and their twins.
-/// Plain textures keep the normal priority. When the card's budget runs short
-/// the system moves memory into the PC's, and with this it moves plain
-/// textures first. Same-settings runs step once into frames 40% slower at
-/// 167-240 s and stay there, the card busy at low power, as if something it
-/// reads every frame went to the PC's memory.
-fn residency_high() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_RESIDENCY_HIGH").is_some_and(|v| v == "1"))
-}
-
-/// Gives new card memory shaders use every frame the highest residency
-/// priority, with [`residency_high`].
-pub(crate) fn hot(device: &ID3D12Device, object: &impl Interface) {
-    if !residency_high() {
-        return;
-    }
-    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
-        return;
-    };
-    // SAFETY: a live heap or resource of the device's, one object and one priority.
-    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_MAXIMUM) };
-    let n = HOT[0].fetch_add(1, Ordering::Relaxed) + 1;
-    if set.is_err() {
-        HOT[1].fetch_add(1, Ordering::Relaxed);
-    }
-    if n == 1 || n.is_multiple_of(1000) {
-        tracing::info!(
-            "card memory shaders use every frame kept on the card before textures (DARNER_RESIDENCY_HIGH), since the start: {n} allocations, {} refused",
-            HOT[1].load(Ordering::Relaxed)
-        );
-    }
-}
-
-/// Allocations [`hot`] gave the highest priority, and those the system refused.
-static HOT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-/// Whether new memory is only asked to be made resident where it is made
-/// (`DARNER_RESIDENT_LATER=1`; off by default), with
-/// `EnqueueMakeResident`: the system pages it in while we go on and signals
-/// a fence of ours. What could name it waits then: a slot of our descriptor
-/// heap before it is written ([`settle`]: on the CPU, then [`mapped`] once for
-/// all asked so far, since lists already sent read the heap as it is), and a
-/// queue before lists are sent to it ([`before_send`]: on the card). Memory the
-/// CPU maps where it is made is still waited for there.
-fn resident_later() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_RESIDENT_LATER").is_some_and(|v| v == "1"))
-}
-
-/// The fence [`resident_soon`] asks with, and the device that asks.
-static LATER: OnceLock<Option<(ID3D12Device3, ID3D12Fence)>> = OnceLock::new();
-/// The last value asked for, and the last one [`settle`] waited for.
-static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Asked, microseconds asking, settles that waited, microseconds of them
-/// (with [`mapped`]), the longest, queue waits.
-static LATER_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-/// New memory (made with [`not_resident`]) is resident when this returns,
-/// and mapped too with `map`; with [`resident_later`], asked to be.
-pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map: bool) -> windows::core::Result<()> {
-    if !wait_resident() {
-        return Ok(());
-    }
-    if resident_later()
-        && let Some((asker, fence)) = LATER
-            .get_or_init(|| {
-                // SAFETY: plain creation.
-                let made = device.cast::<ID3D12Device3>().and_then(|d| Ok((d, unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })));
-                made.inspect_err(|e| tracing::warn!(error = %e, "no EnqueueMakeResident: new memory is waited for where it is made")).ok()
-            })
-            .as_ref()
-    {
-        static ASKING: Mutex<()> = Mutex::new(());
-        let started = std::time::Instant::now();
-        let object: ID3D12Pageable = object.cast()?;
-        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
-        let value = ASKED.load(Ordering::Relaxed) + 1;
-        // SAFETY: a live heap or resource of the device's, our fence.
-        unsafe { asker.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(object)], fence, value)? };
-        ASKED.store(value, Ordering::Release);
-        LATER_STATS[0].fetch_add(1, Ordering::Relaxed);
-        LATER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        return Ok(());
-    }
-    resident(device, object)?;
-    if map { mapped(device) } else { Ok(()) }
-}
-
-/// What [`resident_soon`] asked for is resident and mapped when this
-/// returns. Called before a slot of our descriptor heap is written.
-pub(crate) fn settle() {
-    let asked = ASKED.load(Ordering::Acquire);
-    if asked != SETTLED.load(Ordering::Acquire) {
-        wait_asked(asked);
-    }
-}
-
-#[cold]
-fn wait_asked(asked: u64) {
-    // (The event's handle as a number: a handle is not Send.)
-    static WAITING: Mutex<Option<usize>> = Mutex::new(None);
-    let Some(Some((asker, fence))) = LATER.get() else { return };
-    let started = std::time::Instant::now();
-    let mut event = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    if SETTLED.load(Ordering::Acquire) >= asked {
-        return;
-    }
-    // SAFETY: our fence, an event only this lock's holder waits on.
-    unsafe {
-        if fence.GetCompletedValue() < asked {
-            if event.is_none() {
-                *event = CreateEventW(None, false, false, None).ok().map(|e| e.0 as usize);
-            }
-            match event.map(|e| HANDLE(e as *mut _)) {
-                Some(e) if fence.SetEventOnCompletion(asked, e).is_ok() => {
-                    WaitForSingleObject(e, INFINITE);
-                }
-                _ => {
-                    while fence.GetCompletedValue() < asked {
-                        std::thread::yield_now();
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(device) = asker.cast::<ID3D12Device>()
-        && let Err(e) = mapped(&device)
-    {
-        tracing::warn!(error = %e, "new memory not waited for until it is mapped");
-    }
-    SETTLED.fetch_max(asked, Ordering::Release);
-    let us = started.elapsed().as_micros() as u64;
-    let n = LATER_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
-    LATER_STATS[3].fetch_add(us, Ordering::Relaxed);
-    LATER_STATS[4].fetch_max(us, Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
-        let ms = |i: usize| LATER_STATS[i].load(Ordering::Relaxed) as f64 / 1000.0;
-        tracing::info!(
-            "new memory asked to be resident where it is made (DARNER_RESIDENT_LATER=1), since the start: {} times, {:.1} ms asking; waited for before a descriptor slot {n} times, {:.1} ms with the mapping, the longest {:.1} ms; queues waited on the card {} times",
-            LATER_STATS[0].load(Ordering::Relaxed),
-            ms(1),
-            ms(3),
-            ms(4),
-            LATER_STATS[5].load(Ordering::Relaxed)
-        );
-    }
-}
-
-/// Lists sent to `queue` after this wait on the card for what
-/// [`resident_soon`] asked for.
-pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
-    let asked = ASKED.load(Ordering::Acquire);
-    if asked == 0 {
-        return;
-    }
-    let Some(Some((_, fence))) = LATER.get() else { return };
-    // SAFETY: our fence and a live queue.
-    unsafe {
-        if fence.GetCompletedValue() < asked {
-            let _ = queue.Wait(fence, asked);
-            LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Times, microseconds and the longest of [`resident`].
-static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// Whether memory the card was given stays with it while there is room (on
-/// by default; `DARNER_KEEP_FREED=0`: it is given back as before). A shader
-/// that reads past a view (a raw load through a typed, structured or
-/// constant buffer view has no end on AMD: `indirect::tests::raw_loads_past_views`)
-/// or through a slot that shows wrong data reads whatever lies there, and
-/// nothing happens; where memory was given back it is a page fault, and the
-/// device is lost. Both losses of 2026-11-25 were reads in memory given back
-/// seconds before (a block of textures; a list's scratch and a window of
-/// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
-/// 85 % of the card's budget, windows of title memory and staging buffers
-/// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
-/// scratch chunks.
-pub(crate) fn keep_freed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_KEEP_FREED").is_none_or(|v| v != "0"))
-}
-
-/// Effective idle timeout (in milliseconds) for system-RAM caches (staging
-/// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes ([`keep_freed`]).
-pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    let effective = match (avail_phys, crate::residency::headroom()) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
-}
-
-fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
-    if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
-    }
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
-    let Some(avail) = avail_phys else {
-        return NORMAL_MS;
-    };
-    if avail < 2 * GIB {
-        HIGH_MS
-    } else if avail < 4 * GIB {
-        MODERATE_MS
-    } else {
-        NORMAL_MS
-    }
-}
-
-/// How many references are held on a host object (its COM count): ours
-/// all, since the host's views and commands hold none. A buffer or texture
-/// with one is held by its owner alone: no descriptor slot keeps it
-/// (`HostHeap::kept`) and no list (`HostList::keep`).
-pub(crate) fn references(object: &impl Interface) -> u32 {
-    type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
-    let raw = object.as_raw();
-    // SAFETY: a live COM object, whose first three methods are those of
-    // `IUnknown` (query, add a reference, release one); the pair leaves the
-    // count as it was, and the release returns it. The first is not called.
-    unsafe {
-        let methods = *raw.cast::<*const [Method; 3]>();
-        ((*methods)[1])(raw);
-        ((*methods)[2])(raw)
-    }
-}
-
-/// Pressure-only retirement of idle host lists and oversized fetch buffers.
-/// A process-wide opt-out for matched measurements and compatibility diagnosis.
-fn idle_reclaim() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_IDLE_RECLAIM").is_none_or(|v| v != "0"))
-}
+/// (`DARNER_IDLE_RECLAIM` / `vram_keep` / residency helpers moved to `host/alloc.rs`).
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
@@ -1764,63 +1016,7 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
-/// Says [`removal_context`] in the log, once, with the removal reason and
-/// the device-removed data the runtime kept ([`dred_kept`]: the faulting
-/// address in every build, breadcrumbs with hardware ray tracing): called by
-/// whoever finds the host device removed. Always: a crash path.
-pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::AcqRel) {
-        // Another thread found the device gone first and is writing this.
-        // Waiting for it (a while at most, in case it waits for a lock held
-        // here): returning at once let this thread's failure end the process
-        // before the report was in the log (5 of 13 losses on an RTX 3090).
-        let since = std::time::Instant::now();
-        while !DONE.load(Ordering::Acquire) && since.elapsed() < std::time::Duration::from_secs(3) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        return;
-    }
-    say_removal_context();
-    DONE.store(true, Ordering::Release);
-}
-
-fn say_removal_context() {
-    tracing::error!("when the host device went: {}", removal_context());
-    let Some(host) = host() else { return };
-    // SAFETY: plain queries of a removed device.
-    let reason = match unsafe { host.device.GetDeviceRemovedReason() } {
-        Ok(()) => "none given (the device says it is not removed)".to_owned(),
-        Err(e) => format!("{e}"),
-    };
-    let (faults, crumbs) = dred_kept();
-    let data = host.removal_data(&[]);
-    tracing::error!(
-        "device removed: {reason}; device-removed data (faulting address kept {faults}, breadcrumbs kept {crumbs}){}",
-        if data.is_empty() { "; none: no page fault recorded" } else { &data }
-    );
-}
-
-/// What device-removed data the runtime is asked to keep, at the device's
-/// making: `(faulting address, breadcrumbs)`. The faulting address in every
-/// build (it costs next to nothing); breadcrumbs (which list stopped, at
-/// which command) with the diagnostics switches, and with hardware ray
-/// tracing (`DARNER_HW_RT=1`, whose device losses name nothing otherwise)
-/// when asked for with `DARNER_D3D12_DRED=1` or `light`, in any build: on
-/// an RTX 2080 Ti they took the card from 49 to 134 ms a frame.
-/// `DARNER_D3D12_DRED=0`: none.
-pub(crate) fn dred_kept() -> (bool, bool) {
-    static KEPT: OnceLock<(bool, bool)> = OnceLock::new();
-    *KEPT.get_or_init(|| {
-        let asked = std::env::var_os("DARNER_D3D12_DRED");
-        if asked.as_ref().is_some_and(|v| v == "0") {
-            return (false, false);
-        }
-        let rt_crumbs = asked.is_some_and(|v| v == "1" || v == "light") && crate::hwrt::requested();
-        (true, dred_on() || dred_light() || rt_crumbs)
-    })
-}
+/// (`log_removal_context`, `say_removal_context`, `dred_kept` moved to `host/dred.rs`).
 
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
@@ -2137,83 +1333,7 @@ pub(crate) static VIDEO_MEMORY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4
 /// When [`VIDEO_MEMORY`] was stored: [`now_ms`] plus one (0: never).
 pub(crate) static VIDEO_MEMORY_AT: AtomicU64 = AtomicU64::new(0);
 
-/// The host GPU, created on first use; `None` without one (a run then
-/// behaves as before: nothing executes).
-/// The most of the card's memory taken as this process's budget, in bytes, whatever the system
-/// gives (`DARNER_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
-/// texture queue's line, the card copies of title buffers and what is kept for render targets
-/// are all sized from the budget, so a smaller one leaves the rest of the card to other
-/// programs, and keeps a card with little memory from being filled to the point where the
-/// system moves its memory into the PC's.
-fn vram_budget_cap() -> Option<u64> {
-    static CAP: OnceLock<Option<u64>> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let mb = std::env::var("DARNER_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
-        let mb = mb.max(2048);
-        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (DARNER_VRAM_BUDGET_MB)");
-        Some(mb << 20)
-    })
-}
-
-/// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
-const SMALL_CARD_BUDGET: u64 = 7680 << 20;
-
-/// What a small card's budget is planned under, in bytes, when no `DARNER_VRAM_BUDGET_MB` is
-/// given (`DARNER_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
-///
-/// The planners (the texture park's target, the card copies of title buffers, the room kept for
-/// render targets) weigh DXGI's use against the budget, but DLSS, the driver and the swap chain
-/// take card memory after them that none of them counts: 419-436 MB "unaccounted" on an RTX 4050
-/// Laptop 6 GB (budget 5,116 MB), whose use then sat at 5,264-5,296 MB, over the budget for the
-/// rest of the run, and Windows moved card memory into the PC's on its own (the shared use went
-/// from 1.1 to 4.9 GB in ten seconds, frames to 12 a second). An RTX 3050 8 GB at its budget
-/// line had MMU faults and a silent hang (#145). The other lines under the budget keep 500-700 MB
-/// (`DARNER_DEMOTE_HEADROOM_MB`, `DARNER_HOT_PAGES_HEADROOM_MB`, `DARNER_TEX_RESIDENCY_HEADROOM_MB`).
-fn small_card_headroom() -> u64 {
-    static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("DARNER_SMALL_CARD_HEADROOM_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
-            .min(2048)
-    }) << 20
-}
-
-/// The budget planned with for a system budget of `system` bytes: `cap` when given (the
-/// player's limit, as before); else, on a card under [`SMALL_CARD_BUDGET`], `system` less
-/// `headroom`, never under 2 GiB nor over `system`; else `system`.
-fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
-    if let Some(cap) = cap {
-        return system.min(cap);
-    }
-    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
-        return system;
-    }
-    system.saturating_sub(headroom).max(2048 << 20).min(system)
-}
-
-#[cfg(test)]
-mod planned_budget_tests {
-    use super::planned_budget;
-    const MB: u64 = 1 << 20;
-
-    #[test]
-    fn small_cards_plan_under_their_budget_others_as_before() {
-        // RTX 4050 Laptop 6 GB: 5,116 MB less 512.
-        assert_eq!(planned_budget(5116 * MB, None, 512 * MB), 4604 * MB);
-        // An explicit limit decides, as before.
-        assert_eq!(planned_budget(5116 * MB, Some(4096 * MB), 512 * MB), 4096 * MB);
-        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB), 5116 * MB);
-        // A 12 GB card and an unknown budget: unchanged.
-        assert_eq!(planned_budget(11_000 * MB, None, 512 * MB), 11_000 * MB);
-        assert_eq!(planned_budget(0, None, 512 * MB), 0);
-        // Off, and never under 2 GiB.
-        assert_eq!(planned_budget(5116 * MB, None, 0), 5116 * MB);
-        assert_eq!(planned_budget(2300 * MB, None, 512 * MB), 2048 * MB);
-        assert_eq!(planned_budget(1500 * MB, None, 512 * MB), 1500 * MB);
-    }
-}
+/// (`vram_budget_cap`, `small_card_headroom`, `planned_budget` moved to `host/alloc.rs`).
 
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
@@ -2351,6 +1471,7 @@ fn say_separation_switches() {
 }
 
 fn create() -> anyhow::Result<Host> {
+    enable_low_jitter_os();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -2531,6 +1652,7 @@ fn create() -> anyhow::Result<Host> {
         // The dedicated COPY queue for lazy readback, when the switch is on
         // (`DARNER_GPU_OWNED=1`); nothing at all when it is not.
         crate::gpu_owned::init(&device, &fence);
+        two_queues::init_hardware_queues(&device, &fence);
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2551,6 +1673,32 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(a) = &adapter
+            && let Ok(d) = a.GetDesc1()
+        {
+            let mut opts6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `opts6` of the given size.
+            let vrs_tier = unsafe {
+                device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut opts6).cast(),
+                        size_of_val(&opts6) as u32,
+                    )
+                    .is_ok()
+            }
+            .then(|| opts6.VariableShadingRateTier.0.max(0) as u32)
+            .unwrap_or(0);
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]);
+            crate::autotune::attach_adapter(
+                d.VendorId,
+                d.DeviceId,
+                d.DedicatedVideoMemory as u64,
+                vrs_tier,
+                &name,
+            );
+        }
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
@@ -2778,42 +1926,7 @@ mod tests {
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
     }
 
-    /// High residency priority for what the card writes in its own memory;
-    /// normal (none given) for what it only reads and for the PC's memory.
-    #[test]
-    fn memory_the_card_writes_is_kept_first() {
-        use windows::Win32::Graphics::Direct3D12::*;
-        let high = Some(D3D12_RESIDENCY_PRIORITY_HIGH);
-        let own = (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN);
-        for flags in [
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-        ] {
-            assert_eq!(super::residency_priority(flags, own.0, own.1), high);
-        }
-        // A texture the title fills: read only.
-        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, own.0, own.1), None);
-        // The PC's memory, shared with the card or for uploads.
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0), None);
-        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
-        // The card's own memory named as a custom heap.
-        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
-    }
-
-    /// A list of ours is found by its name, with the debug layer's note or not.
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn a_list_is_found_by_the_number_in_its_name() {
-        assert_eq!(super::list_number("darner host list 7"), Some(7));
-        assert_eq!(super::list_number("darner host list 158 (debug layer indirect)"), Some(158));
-        assert_eq!(super::list_number("darner host list 7x"), None);
-        assert_eq!(super::list_number("darner host list 7 x"), None);
-        assert_eq!(super::list_number("another list 7"), None);
-        assert_eq!(super::list_number(""), None);
-    }
+    // (`memory_the_card_writes_is_kept_first` moved to `host/alloc.rs`; `a_list_is_found_by_the_number_in_its_name` moved to `host/dred.rs`).
 
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
@@ -3088,10 +2201,10 @@ pub(crate) struct HostList {
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    pub(super) pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
-    indirects: indirects::Shared,
+    pub(super) indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps:
@@ -3156,7 +2269,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
-    notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    pub(super) notes: std::sync::Arc<Mutex<Vec<Note>>>,
     /// With `DARNER_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -3350,7 +2463,7 @@ const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
-type Note = (String, Option<(u64, u64)>);
+pub(super) type Note = (String, Option<(u64, u64)>);
 
 type States = std::collections::HashMap<
     usize,
@@ -4025,63 +3138,7 @@ fn record_twin_copy(
     }
 }
 
-/// Whether device-removed data is on (`DARNER_D3D12_DRED`, diagnostics
-/// builds).
-pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DRED") && !dred_faults() && !dred_light())
-}
-
-/// Breadcrumbs and the faulting address, but no markers and no texts
-/// (`DARNER_D3D12_DRED=light`): which list a removed device stopped in, at
-/// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
-pub(crate) fn dred_light() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("DARNER_D3D12_DRED").is_some_and(|v| v == "light")
-    })
-}
-
-/// Any of the three.
-pub(crate) fn dred_any() -> bool {
-    dred_on() || dred_light() || dred_faults()
-}
-
-/// Whether only the faulting address of a removed device is kept
-/// (`DARNER_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
-pub(crate) fn dred_faults() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("DARNER_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
-}
-
-/// The lists alive while device-removed data is on, by the number their name
-/// ends in, with their marker texts and the pipelines they bind: a report made
-/// on another thread than the one that submits has no lists of its own.
-#[cfg(feature = "diagnostics")]
-#[allow(clippy::type_complexity)]
-static LIST_NOTES: Mutex<
-    std::collections::BTreeMap<
-        u32,
-        (
-            std::sync::Weak<Mutex<Vec<Note>>>,
-            std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
-            std::sync::Weak<Mutex<indirects::Indirects>>,
-        ),
-    >,
-> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The number in the name of a list of ours ("darner host list 7", which the
-/// debug layer ends with a note of its own in brackets).
-#[cfg(feature = "diagnostics")]
-fn list_number(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("darner host list ")?;
-    let digits = rest.split(' ').next()?;
-    (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
-}
+/// (`dred_on`, `dred_light`, `dred_any`, `dred_faults`, `LIST_NOTES`, `list_number` moved to `host/dred.rs`).
 
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
@@ -8987,6 +8044,31 @@ pub(crate) mod awake;
 mod bus;
 pub(crate) mod card_copy;
 mod card_steps;
+mod alloc;
+pub(crate) use alloc::{
+    before_send, buffer_mapped, buffer_not_resident, buffer_resident, fresh, hot, keep_freed, mapped,
+    not_resident, prioritise_target_heap, ram_idle_ms, references, resident, resident_soon, settle,
+    vram_idle_ms, vram_keep_below, with_copy_queue_sync,
+};
+#[cfg(test)]
+pub(crate) use alloc::{planned_budget, ram_idle_for, residency_priority, vram_keep};
+use alloc::{idle_reclaim, small_card_headroom, vram_budget_cap};
+mod barriers;
+#[allow(unused_imports)]
+pub(crate) use barriers::{
+    EnhancedBatch, EnhancedMapping, emit_barriers, map_legacy_state, scoped_uav_barriers, transition, uav_barrier,
+};
+mod device_caps;
+#[allow(unused_imports)]
+pub(crate) use device_caps::{DeviceCaps, probe_device_caps};
+use device_caps::{no_resizable_bar, require_direct_heaps};
+mod dred;
+#[allow(unused_imports)]
+pub(crate) use dred::{
+    dred_any, dred_faults, dred_kept, dred_light, dred_on, log_removal_context, recent_pass_tags, tag_pass,
+};
+#[cfg(feature = "diagnostics")]
+use dred::{LIST_NOTES, list_number};
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 pub(crate) mod heap_order;
@@ -9353,6 +8435,7 @@ fn hand_back(back: &[Declared]) {
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
+            crate::prof::record_pcie_readback(written as u64);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -9385,6 +8468,7 @@ fn hand_back(back: &[Declared]) {
         }
         for (from, to) in spans {
             let written = shadow.copy_back(from, to - from);
+            crate::prof::record_pcie_readback(written as u64);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -9394,62 +8478,6 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
-    /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
-    pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
-            mesh
-        })
-    }
-
-    /// Whether the host GPU supports the depth bounds test; logged once.
-    pub(crate) fn depth_bounds(&self) -> bool {
-        static BOUNDS: OnceLock<bool> = OnceLock::new();
-        *BOUNDS.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS2,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.DepthBoundsTestSupported.as_bool();
-            tracing::info!(supported, "host depth bounds support");
-            supported
-        })
-    }
-
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
@@ -11364,10 +10392,13 @@ impl Host {
             }
             {
                 use crate::shadow::CARD_STATS;
+                let elapsed_us = waiting.elapsed().as_micros() as u64;
+                crate::prof::record_sync_wait(elapsed_us);
+                crate::prof::record_pcie_readback(total);
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
-                CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                CARD_STATS[6].fetch_add(elapsed_us, Ordering::Relaxed);
             }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
@@ -11836,9 +10867,11 @@ impl Host {
                     }
                 }
                 let gpu = waiting.elapsed();
-                LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-                LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-                SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                let gpu_us = gpu.as_micros() as u64;
+                crate::prof::record_sync_wait(gpu_us);
+                LATE_STATS[12].fetch_add(gpu_us, Ordering::Relaxed);
+                LATE_WAITED[why.min(10)].fetch_add(gpu_us, Ordering::Relaxed);
+                SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
                     format!("{flights} submissions sent ahead, settled together")
@@ -12683,6 +11716,16 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            if two_queues::run_enabled() {
+                let mut touched: Vec<usize> = runs
+                    .iter()
+                    .flat_map(|r| r.states.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect::<Vec<_>>())
+                    .collect();
+                touched.sort_unstable();
+                touched.dedup();
+                two_queues::sync_direct_dependencies(&self.queue, *submitted, &touched, &touched);
+            }
+            crate::bump_arena::advance_frame_epoch(crate::frame::current());
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 // Before the first list runs: the blocks are no-access, and
@@ -12880,166 +11923,7 @@ impl Host {
         None
     }
 
-    /// With `DARNER_D3D12_DRED`: the faulting address and the allocations
-    /// it lies in (by the names we give them) or the title memory copy just
-    /// below it; for each list that did not finish, the command it stopped
-    /// at and what the draws and dispatches in flight there run (or, in
-    /// lists that never started, the pipelines they bind).
-    fn removal_data(&self, runs: &[&HostList]) -> String {
-        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let mut fault_va = None;
-        // SAFETY: the outputs are the runtime's, valid while the device
-        // lives; nodes are walked as linked, histories have their counts.
-        unsafe {
-            let fault = dred.GetPageFaultAllocationOutput1();
-            if fault.as_ref().is_ok_and(|f| f.PageFaultVA == 0) {
-                // A hang (0x887A0006) is a timeout, not a bad address: no fault to name.
-                text.push_str("; no page fault (a hang or a reset, not a bad address)");
-            }
-            if let Ok(fault) = fault
-                && fault.PageFaultVA != 0
-            {
-                let va = fault.PageFaultVA;
-                fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
-                for (what, head) in [
-                    ("inside", fault.pHeadExistingAllocationNode),
-                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
-                ] {
-                    let mut names = Vec::new();
-                    let mut node = head;
-                    while let Some(n) = node.as_ref()
-                        && names.len() < 8
-                    {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
-                            n.ObjectNameW.to_string().unwrap_or_default()
-                        };
-                        names.push(format!("{name} (type {})", n.AllocationType.0));
-                        node = n.pNext;
-                    }
-                    if !names.is_empty() {
-                        text.push_str(&format!("; {what} {names:?}"));
-                    }
-                }
-                text.push_str(&crate::shadow::near(va));
-                text.push_str(&crate::descriptor::host::near_heaps(va));
-                #[cfg(feature = "diagnostics")]
-                text.push_str(&crate::book::at_loss(va));
-            }
-            // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
-            if dred_faults() {
-                return text;
-            }
-            // Breadcrumbs not asked for at the device's making: the runtime answers
-            // DXGI_ERROR_UNSUPPORTED (0x887A0004), which says nothing about the loss.
-            if !dred_kept().1 {
-                text.push_str("; breadcrumbs not kept in this run");
-                return text;
-            }
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
-                Ok(crumbs) => crumbs,
-                Err(e) => {
-                    text.push_str(&format!("; no breadcrumbs ({e})"));
-                    return text;
-                }
-            };
-            // Every list's progress (done/count), in the runtime's order.
-            let mut progress = Vec::new();
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
-                node = p.pNext;
-            }
-            text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
-            let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    let named = [
-                        (!p.pCommandListDebugNameW.is_null()).then(|| p.pCommandListDebugNameW.to_string().unwrap_or_default()),
-                        (!p.pCommandListDebugNameA.is_null()).then(|| {
-                            std::ffi::CStr::from_ptr(p.pCommandListDebugNameA.cast()).to_string_lossy().into_owned()
-                        }),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .unwrap_or_default();
-                    text.push_str(&format!(" of \"{named}\""));
-                    // Not one of the caller's: by the name.
-                    #[cfg(feature = "diagnostics")]
-                    let by_name = list_number(&named).and_then(|n| {
-                        let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                        all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
-                    });
-                    #[cfg(feature = "diagnostics")]
-                    let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
-                        let n = list_number(&named)?;
-                        LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
-                    });
-                    #[cfg(not(feature = "diagnostics"))]
-                    #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
-                    #[cfg(feature = "diagnostics")]
-                    let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
-                    let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
-                    // The k-th marker command is the k-th note.
-                    #[cfg(feature = "diagnostics")]
-                    let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
-                        let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
-                    #[cfg(not(feature = "diagnostics"))]
-                    let markers: Vec<(u32, String)> = Vec::new();
-                    #[cfg(not(feature = "diagnostics"))]
-                    let _ = fault_va;
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(indirects) = indirects {
-                        text.push_str(&indirects_around(history, done as usize, &indirects));
-                    }
-                    // (Without markers a list that stopped midway says what
-                    // it may have been at only by what it binds.)
-                    if (done == 0 || markers.is_empty())
-                        && let Some(bound) = bound
-                    {
-                        let pipelines = bound.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
-                    }
-                }
-                plain = p.pNext;
-            }
-        }
-        text
-    }
+    /// (`Host::removal_data` moved to `host/dred.rs`).
 
     /// Ticks a second of the queue's timestamps; 0 if it has none
     /// (`crate::cardmeter`).
@@ -15346,7 +14230,7 @@ impl HostList {
             .collect();
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { self.list.ResourceBarrier(&barriers) };
+        unsafe { emit_barriers(self, &barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 
@@ -15365,7 +14249,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { crate::barstat::rb(&self.list, &barriers) };
+            unsafe { emit_barriers(self, &barriers) };
         }
     }
 
@@ -19132,9 +18016,111 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
     asked.is_ok() && allowed.as_bool()
 }
 
-/// The swap chain's flags for [`tearing`].
+/// `DARNER_FRAME_LATENCY_1=1`: add `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+/// and cap swap-chain latency to 1 queued frame for minimum mouse-to-photon lag.
+pub(crate) fn frame_latency_1_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FRAME_LATENCY_1").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_LATE_LATCH=1`: enables pre-submit camera CBV late-latching directly
+/// into ReBAR GPU upload memory right before `ExecuteCommandLists`.
+#[allow(dead_code)]
+pub(crate) fn late_latch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LATE_LATCH").is_some_and(|v| v == "1"))
+}
+
+/// Pending yaw/pitch look deltas (packed as `f32::to_bits()`) for pre-submit
+/// camera constant-buffer late-latching on ReBAR systems.
+#[allow(dead_code)]
+pub(crate) struct LateLatchCamera {
+    yaw_bits: std::sync::atomic::AtomicU32,
+    pitch_bits: std::sync::atomic::AtomicU32,
+}
+
+#[allow(dead_code)]
+impl LateLatchCamera {
+    pub(crate) const fn new() -> Self {
+        Self {
+            yaw_bits: std::sync::atomic::AtomicU32::new(0),
+            pitch_bits: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn record_delta(&self, yaw_rad: f32, pitch_rad: f32) {
+        if yaw_rad.is_finite() {
+            self.yaw_bits.store(yaw_rad.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if pitch_rad.is_finite() {
+            self.pitch_bits.store(pitch_rad.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Consumes the latest look delta and patches `[yaw_slot, pitch_slot]` in a
+    /// mapped camera constant buffer slice when `DARNER_LATE_LATCH=1` is active.
+    pub(crate) fn patch_camera_cbv_if_mapped(&self, cbv: &mut [f32], yaw_slot: usize, pitch_slot: usize) -> bool {
+        if cbv.len() <= yaw_slot.max(pitch_slot) {
+            return false;
+        }
+        let dy = f32::from_bits(self.yaw_bits.swap(0, std::sync::atomic::Ordering::AcqRel));
+        let dp = f32::from_bits(self.pitch_bits.swap(0, std::sync::atomic::Ordering::AcqRel));
+        if dy == 0.0 && dp == 0.0 {
+            return false;
+        }
+        cbv[yaw_slot] += dy;
+        cbv[pitch_slot] += dp;
+        true
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) static LATE_LATCH_CAMERA: LateLatchCamera = LateLatchCamera::new();
+
+/// `DARNER_LOW_JITTER_OS=1`: requests 0.5 ms Windows system timer resolution
+/// via `ntdll.dll!NtSetTimerResolution(5000, 1, &mut cur)` so sleep/pacing
+/// waits do not quantize onto the default 15.6 ms tick.
+pub(crate) fn enable_low_jitter_os() -> Option<u32> {
+    if !std::env::var_os("DARNER_LOW_JITTER_OS").is_some_and(|v| v == "1") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{s, w};
+        type NtSetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+        // SAFETY: System32-only load of ntdll.dll and standard NtSetTimerResolution signature.
+        unsafe {
+            let m = LoadLibraryExW(w!("ntdll.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let proc = GetProcAddress(m, s!("NtSetTimerResolution"))?;
+            let f: NtSetTimerResolution = std::mem::transmute(proc);
+            let mut actual = 0u32;
+            let status = f(5000, 1, &mut actual);
+            if status == 0 {
+                tracing::info!(resolution_100ns = actual, "low-jitter OS timer enabled (DARNER_LOW_JITTER_OS=1)");
+                return Some(actual);
+            }
+        }
+    }
+    None
+}
+
+/// The swap chain's flags for [`tearing`] and optional [`frame_latency_1_on`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    chain_flags_with(tearing, frame_latency_1_on())
+}
+
+fn chain_flags_with(tearing: bool, waitable_latency_1: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = DXGI_SWAP_CHAIN_FLAG(0);
+    if tearing {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if waitable_latency_1 {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -19544,12 +18530,24 @@ impl Meter {
                      MB by swizzle mode: {}",
                     cpu_us / 1e3,
                     cpu_bytes / 1e6,
-                    std::env::var("DARNER_GPU_DETILE").unwrap_or_else(|_| "0".into()),
+                    std::env::var("DARNER_GPU_DETILE").unwrap_or_else(|_| {
+                        if crate::gpudetile::on() { "auto(1)".into() } else { "auto(0)".into() }
+                    }),
                     card_bytes / 1e6,
                     card_us / 1e3,
                     modes.join(", ")
                 );
             }
+            crate::autotune::observe_second(crate::autotune::SecondSample {
+                frame_ms: ms,
+                cpu_prep_ms: cpu,
+                gpu_wait_ms: gpu,
+                detile_cpu_ms: cpu_us / 1e3,
+                detile_gpu_ms: card_us / 1e3,
+                detile_made: card_made,
+                detile_refused: card_refused,
+                vram: host().and_then(Host::video_memory),
+            });
             let [through, left, filled, short] =
                 [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left + filled > 0.0 {
@@ -20310,6 +19308,7 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
+                    crate::vrs_mask::clear_for_ui_or_present(list);
                     let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
@@ -20366,6 +19365,7 @@ impl Host {
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 list.ResourceBarrier(&pre);
+                crate::vrs_mask::clear_for_ui_or_present(list);
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -20761,6 +19761,13 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
+            if frame_latency_1_on() {
+                if let Err(e) = swap_chain.SetMaximumFrameLatency(1) {
+                    tracing::debug!(error = %e, "SetMaximumFrameLatency(1) skipped on this swap chain");
+                } else {
+                    tracing::info!("swap chain latency capped to 1 frame (DARNER_FRAME_LATENCY_1=1)");
+                }
+            }
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list()?;
             copy.close();
@@ -21348,8 +20355,14 @@ impl Host {
             VIDEO_MEMORY_AT.store(now_ms() + 1, Ordering::Release);
         }
         // (`DARNER_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
-        // small card is planned under its budget, [`small_card_headroom`])
-        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        // small card is planned under its budget, [`small_card_headroom`] / [`crate::autotune`])
+        static EXPLICIT_HEADROOM: OnceLock<bool> = OnceLock::new();
+        let headroom = if *EXPLICIT_HEADROOM.get_or_init(|| std::env::var_os("DARNER_SMALL_CARD_HEADROOM_MB").is_some()) {
+            small_card_headroom()
+        } else {
+            small_card_headroom().max(crate::autotune::vram_headroom_bytes())
+        };
+        let budget = planned_budget(own.Budget, vram_budget_cap(), headroom);
         static SAID: std::sync::Once = std::sync::Once::new();
         if budget < own.Budget && vram_budget_cap().is_none() {
             SAID.call_once(|| {
@@ -21512,54 +20525,7 @@ impl Host {
         }
     }
 
-    /// Whether buffers can lie in the card's memory and be mapped by the CPU
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
-    pub(crate) fn mapped_card_memory(&self) -> bool {
-        static THERE: OnceLock<bool> = OnceLock::new();
-        *THERE.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
-            if !supported {
-                // A quarter of players' logs (72 of 266 on 2026-12-03); the title's graphics
-                // heap then has no twin on the card and the card copies take slower ways.
-                // GPU upload heaps need Windows 11 24H2 (build 26100) as well as Resizable BAR:
-                // on 23H2 the answer is false with Resizable BAR on (#339).
-                let build = crate::resource::windows_build();
-                if !crate::resource::on_wine() && build.is_some_and(|b| b < crate::resource::SHARE_FROM_BUILD) {
-                    tracing::warn!(
-                        build = build.unwrap_or(0),
-                        "the CPU cannot map the card's memory: this Windows is older than Windows 11 24H2 (build 26100), which GPU upload heaps need besides Resizable BAR; slower, and less tested"
-                    );
-                    crate::start_notice::add(&["The card's memory is not mapped: this needs Windows 11 24H2", "or newer (and Resizable BAR on) for speed, and the card", "is lost (device removed) far less often", ""]);
-                } else if let Some(name) = self.adapter_name().map(|(n, _)| n).filter(|n| no_resizable_bar(n)) {
-                    // A BIOS setting does nothing for these cards (#82): say so, no advice.
-                    tracing::warn!(
-                        card = %name,
-                        "the CPU cannot map the card's memory: this card has no Resizable BAR; slower, less tested"
-                    );
-                    crate::start_notice::add(&["This card has no Resizable BAR, so its memory", "is not mapped: slower, and nothing to change", ""]);
-                } else {
-                    tracing::warn!(
-                        "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or the driver is too old for GPU upload heaps); slower, less tested, and in players' logs about three times as many device losses an hour"
-                    );
-                    crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed,", "and the card is lost (device removed) far less often", ""]);
-                }
-            }
-            supported
-        })
-    }
+    /// (`mapped_card_memory` moved to `host/device_caps.rs`).
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
@@ -21713,105 +20679,7 @@ impl Host {
     }
 }
 
-/// For adapters without device-removed data (the software one): the last
-/// commands each list of the failed submission noted (diagnostics, with
-/// `DARNER_D3D12_DRED`).
-fn last_notes(runs: &[&HostList]) -> String {
-    #[cfg(feature = "diagnostics")]
-    {
-        let mut text = String::new();
-        for (i, r) in runs.iter().enumerate() {
-            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-            for (n, _) in notes.iter().rev().take(6).rev() {
-                text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
-            }
-        }
-        text
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = runs;
-        String::new()
-    }
-}
-
-/// Where the faulting address `va` lies against a range `(start, bytes)` a
-/// command reads (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
-    let end = start + bytes;
-    if va < start {
-        format!(" (fault {:#x} below its source)", start - va)
-    } else if va < end {
-        format!(" (fault at source +{:#x})", va - start)
-    } else {
-        format!(" (fault {:#x} past its source's end)", va - end)
-    }
-}
-
-/// The commands that may have been running where a list stopped at
-/// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`: diagnostics builds with
-/// device-removed data on).
-/// For a list that stopped at command `done`: what the indirect executions
-/// there ran, from the one before it to the next barrier (four at most), and
-/// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
-fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
-    let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
-    let all = all.lock().unwrap_or_else(|e| e.into_inner());
-    let mut text = String::new();
-    let mut shown = 0;
-    let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
-    for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
-        if shown == 4 || (at > done && *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
-            break;
-        }
-        if !indirect(op) && !mesh(op) {
-            continue;
-        }
-        shown += 1;
-        let direct = mesh(op);
-        let nth = if direct { indirects::before(history, at, mesh) } else { indirects::before(history, at, indirect) };
-        let Some((what, words)) = all.nth(nth, direct) else {
-            continue;
-        };
-        text.push_str(&format!("; command {at} ran {what}"));
-        for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
-            text.push_str(&format!(", word {word} slot {slot}: {what}"));
-        }
-    }
-    text
-}
-
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
-        .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
-    let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th (run 41).
-    for i in from.max(done.saturating_sub(4))..to {
-        let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
-            continue;
-        }
-        shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
-    }
-    text
-}
+/// (`last_notes`, `fault_in`, `indirects_around`, `in_flight` moved to `host/dred.rs`).
 
 struct DefragCounter {
     gpu: ID3D12Resource,
@@ -21989,107 +20857,8 @@ impl Host {
     }
 }
 
-pub(crate) fn transition(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    }
-}
-
-/// Resource-scoped UAV barrier borrowing `resource` without altering its COM refcount.
-pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
-    }
-}
-
-/// Builds deduplicated resource-scoped UAV barriers (by COM pointer identity),
-/// preserving first-seen order.
-pub(crate) fn scoped_uav_barriers<'a>(
-    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
-) -> Vec<D3D12_RESOURCE_BARRIER> {
-    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
-    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-    for res in resources {
-        let raw = res.as_raw();
-        if !seen.contains(&raw) {
-            seen.push(raw);
-            barriers.push(uav_barrier(res));
-        }
-    }
-    barriers
-}
-
-/// Every translated shader indexes the descriptor heaps directly (Shader
-/// Model 6.6). Windows 10's own Direct3D 12 refuses those root signature
-/// flags ("Unsupported bit-flag set (root signature flags c00)"): no pipeline
-/// could be made, and the title failed a few seconds later with nothing said
-/// of why (RTX 2080 Ti and RTX 2070 reports, Windows 10, 2026-11-27). Said
-/// plainly here, and the process ends.
-fn require_direct_heaps(device: &ID3D12Device) {
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-    // SAFETY: the feature query writes the structure of the given size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
-    };
-    let model_ok = asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-    let root_ok = root_with_direct_heaps(device);
-    if model_ok && root_ok {
-        return;
-    }
-    let text = format!(
-        "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does; a current graphics driver is needed too.",
-        model.HighestShaderModel.0,
-        if root_ok { "made" } else { "refused" }
-    );
-    tracing::error!("{text}");
-    println!("{text}");
-    std::process::exit(3);
-}
-
-fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: the description lives through the calls; the blob is read in
-    // full before it is released.
-    unsafe {
-        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-        if D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).is_err() {
-            return false;
-        }
-        let Some(blob) = blob else { return false };
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok()
-    }
-}
+/// (`transition`, `uav_barrier`, `scoped_uav_barriers` moved to `host/barriers.rs`;
+/// `require_direct_heaps`, `root_with_direct_heaps` moved to `host/device_caps.rs`).
 
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
@@ -24472,6 +23241,27 @@ void main(uint3 tid : SV_DispatchThreadID) {
         assert!(!refresh_within_covers_or_insert(&mut spans, 0x2800, 0x5200));
         assert_eq!(spans, vec![(0x1000, 0x6000)]);
         assert!(refresh_within_covers_or_insert(&mut spans, 0x1000, 0x6000));
+    }
+
+    #[test]
+    fn frame_latency_flags_and_late_latch_camera_patch_behave_cleanly() {
+        let base = super::chain_flags_with(true, false);
+        let low_lat = super::chain_flags_with(true, true);
+        assert_ne!(base.0, low_lat.0);
+        assert_ne!(low_lat.0 & super::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0, 0);
+
+        let cam = super::LateLatchCamera::new();
+        let mut cbv = [1.0f32, 2.0, 3.0, 4.0];
+        assert!(!cam.patch_camera_cbv_if_mapped(&mut cbv, 0, 1));
+        cam.record_delta(0.05, -0.02);
+        assert!(cam.patch_camera_cbv_if_mapped(&mut cbv, 0, 1));
+        assert!((cbv[0] - 1.05).abs() < 1e-6);
+        assert!((cbv[1] - 1.98).abs() < 1e-6);
+        // Consumed once; second call is a clean no-op.
+        assert!(!cam.patch_camera_cbv_if_mapped(&mut cbv, 0, 1));
+        // Out-of-bounds slot safely rejected.
+        cam.record_delta(0.1, 0.1);
+        assert!(!cam.patch_camera_cbv_if_mapped(&mut cbv, 8, 9));
     }
 }
 

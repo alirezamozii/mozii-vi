@@ -1,0 +1,451 @@
+A**No—these ports are nowhere near their technical ceiling.** Right now, the community has only finished **Phase 1 ("make the executable boot and survive")**, and most active forks are hitting an artificial plateau around 15–26 FPS because they are stacking band-aid patches on top of `VIctory`'s hastily built Day-1 brute-force compatibility layer instead of re-architecting the engine backbone.
+
+Three hard facts already prove this is *not* the end of the road—and that lower-end PCs are viable too:
+
+1. **The UMA wall is breakable:** `VIctory-xmem` on Linux patched AMD's open-source RADV driver to map the game's memory straight to the GPU instead of copying gigabytes across PCIe every frame. That single architectural fix cut system RAM usage from **~27 GB down to 12 GB**, turned **Ray Tracing ON**, and pushed native framerates to **20–44 FPS** on AMD cards.
+2. **Low-end hardware can already boot it:** `victory-lowmem` is already running playably (~16 FPS, 84% graphics score) on a **6 GB VRAM card with 16 GB of RAM**, proving the 32–40 GB RAM requirement on mainstream forks is mostly self-inflicted translation bloat—not what *GTA VI* actually needs to run.
+3. **The blindfold just came off:** Until late November, developers were reverse-engineering Xbox's graphics APIs and RDNA2 shaders in the dark. The leaked **Microsoft Xbox GDK** exposes the exact console D3D12.X, shader, and ray-tracing specifications needed to replace guesswork with clean implementations.
+
+To jump from "20 FPS buggy curiosity" to **console-parity graphics, clean Ray Tracing, stable 30–60+ FPS, zero crashes, and 8 GB VRAM / 16 GB RAM playability**, developers have to stop vibe-coding isolated tweaks and execute a full **Phase 2 & Phase 3 Systems Architecture Overhaul**.
+
+Below is the complete Principal Architect's Master Engineering Task List of what they have *not* properly solved yet—and every subsystem they must rebuild to close the gap.
+
+---
+
+## Phase 1: Memory Architecture & UMA Virtualization (The #1 FPS & RAM Bottleneck)
+
+*Why it's broken now:* Xbox Series X|S uses Unified Memory (CPU and GPU share one 16 GB pool). Windows forks mirror huge memory regions in both System RAM and GPU VRAM, hashing and copying gigabytes over the slow PCIe bus every frame—causing 24–40 GB RAM usage, `Error 1455` OOM crashes, and starving the GPU.
+
+* [ ] **1.1 Kill Brute-Force Shadow Mirroring & Per-Frame Memory Diffing**
+* [ ] Remove full-buffer CPU-side dirty scanning and byte-by-byte memory comparisons on every `ExecuteCommandLists` call.
+* [ ] Build a **Resource Ownership & Lifetime Classifier** that categorizes every Xbox allocation into four strict tiers:
+1. *Static Immutable* (vertex/index buffers, static textures → upload once to VRAM, immediately free host shadow copy).
+2. *GPU-Private* (render targets, G-buffers, shadow maps, depth buffers → live exclusively in VRAM, zero host RAM mirror, zero PCIe readback).
+3. *CPU-Write / GPU-Read Dynamic* (constant buffers, instance transforms, UI vertices → place in persistent ReBAR / upload ring buffers).
+4. *True CPU↔GPU Bidirectional Shared* (tiny minority of buffers → tracked with page granularity).
+
+
+
+
+* [ ] **1.2 Implement Hardware-Assisted Dirty-Page Tracking on Windows & Linux**
+* [ ] On Windows, use `VirtualAlloc` with `MEM_WRITE_WATCH` (`GetWriteWatch`) or page-fault (`PAGE_GUARD` / Vectored Exception Handling) traps so only modified **4 KiB pages** trigger PCIe uploads rather than entire multi-megabyte heaps.
+* [ ] On Windows/Linux NVIDIA and AMD cards with **Resizable BAR (ReBAR)** enabled, map dynamic CPU-to-GPU shared buffers into direct CPU-visible VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD` / `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | HOST_VISIBLE_BIT`) to eliminate staging copies.
+* [ ] On Linux Vulkan (AMD & NVIDIA), generalize `VIctory-xmem`'s approach using `VK_EXT_external_memory_host` / userptr mappings so the GPU reads host-allocated game memory in-place without requiring custom Mesa driver forks for every user.
+
+
+* [ ] **1.3 Build True 64 KiB Virtual Memory Aliasing (`VMEM` / `XMem` Parity)**
+* [ ] Replace flat linear buffer allocations with **D3D12 Reserved/Tiled Resources** (`CreateReservedResource`) and **Vulkan Sparse Memory Binding** (`VK_SPARSE_MEMORY_BINDING`), matching Xbox's exact 64 KiB physical page tables (`VirtualAlloc` / `MapTitleEsram` equivalents).
+* [ ] Support **Placed Resource Aliasing** accurately (RAGE 9 reuses the exact same VRAM addresses for different render targets at different phases of a single frame—current forks allocate separate buffers for each alias, exploding VRAM usage).
+* [ ] Implement a real **LRU VRAM Residency & Eviction Manager** (`MakeResident` / `Evict` with strict VRAM budgets) so active world memory stays capped around 10–14 GB RAM + 6–12 GB VRAM instead of leaking upward until a crash.
+
+
+* [ ] **1.4 Fix Session & Memory Leak Hygiene**
+* [ ] Track all game-side virtual allocations by address range and strictly release orphaned GPU descriptors, staging buffers, and heaps during mission restarts, fast travel, and cutscene transitions.
+
+
+
+---
+
+## Phase 2: Command Queue Pipelining & GPU Synchronization (Breaking the 20 FPS Wall)
+
+*Why it's broken now:* To avoid race conditions on their mirrored memory, forks insert hard CPU waits on GPU completion and serialize command submission. The CPU and GPU take turns sitting idle instead of working simultaneously, and mismatched resource states trigger `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) crashes.
+
+* [ ] **2.1 Eliminate Synchronous Pipeline Bubbles**
+* [ ] Strip out per-submission `WaitForSingleObject` / `QueueWaitIdle` stalls between draw calls and frame boundaries.
+* [ ] Implement a proper **N-Frame-in-Flight Ring Architecture** (2–3 frames overlapped) with timeline semaphores / D3D12 Fences so CPU Frame *N+1* builds command lists while the GPU executes Frame *N*.
+* [ ] Replace synchronous GPU→CPU fence waits on non-critical queries (occlusion culling queries, timestamp stats) with 1–2 frame deferred reads or async ring readbacks.
+
+
+* [ ] **2.2 Native Multi-Queue Hardware Mapping**
+* [ ] Map Xbox's **Direct Graphics**, **Async Compute**, and **DMA Copy** queues 1:1 to real PC D3D12/Vulkan hardware queues instead of flattening async compute passes onto the main graphics queue.
+* [ ] Correctly translate Xbox's **fine-grained cross-queue fences and split barriers** so RAGE 9's async compute lighting, post-processing, and culling run concurrently with rasterization just like on Series X.
+
+
+* [ ] **2.3 Zero-Allocation Hot-Path Command Translation**
+* [ ] Audit the `d3d12_xs` command-list interception hot path: remove all heap allocations (`Vec::new`, `HashMap` lookups, string formatting, mutex contention, debug logging) from per-draw-call paths.
+* [ ] Use pre-allocated linear bump arenas per worker thread and flat array/slot-map lookups for GPU descriptors and root signatures.
+* [ ] Optimize `ExecuteIndirect` / Multi-Draw Indirect (MDI) translation so GPU-driven culling draws execute natively without CPU interception.
+
+
+* [ ] **2.4 Eliminate `0x887A0006` GPU Hangs via Exact Barrier & State Tracking**
+* [ ] Xbox D3D12.X relaxes several resource transition rules and cache flushes compared to PC D3D12/Vulkan. Build a lightweight **Exact Resource State & Cache-Coherency Tracker** (using the leaked GDK rules) that inserts *only* the missing PC UAV barriers, render-target transitions, and read/write hazards without over-barriering.
+* [ ] Add automated **GPU Breadcrumb / DRED (Device Removed Extended Data) Diagnostics** to log the exact RAGE render pass, shader hash, and draw call whenever a GPU hang occurs instead of guessing.
+
+
+
+---
+
+## Phase 3: Production-Grade RDNA2 Shader Compiler (Fixing Visual Bugs, Stutter & 40% Overhead)
+
+*Why it's broken now:* Forks use naive instruction-by-instruction translators on ~26,500+ raw Xbox RDNA2 binary shaders. They inject slow dirty-mark atomics into shaders, mishandle Wave64-to-Wave32 differences on NVIDIA (causing missing faces/heads and broken lighting), and compile 90,000+ pipeline states on the fly during gameplay.
+
+* [ ] **3.1 Replace Naive Instruction Lifters with an SSA Optimizing Compiler**
+* [ ] Lift RDNA2 ISA binaries into a structured **SSA Intermediate Representation (IR)** (or directly into LLVM/NIR/SPIR-V IR) instead of emitting verbose 1-to-1 DXIL/SPIR-V instructions.
+* [ ] Run standard compiler optimization passes before emitting final DXIL/SPIR-V: **Dead Code Elimination (DCE)**, **Constant Folding**, **Algebraic Simplification**, **Copy Propagation**, and **Register-Pressure Reduction** (bloated lifted shaders spill registers to slow VRAM scratch memory, tanking GPU occupancy).
+
+
+* [ ] **3.2 Strip Dirty-Mark Atomic Instrumentation from Shaders**
+* [ ] Stop injecting global atomic dirty-page markers into every shader that writes memory.
+* [ ] Use static analysis of shader resource bindings to remove 100% of dirty-mark atomics from GPU-private render targets and compute buffers—recovering an immediate **30–50% raw shader throughput**.
+
+
+* [ ] **3.3 Solve the Wave64 ↔ Wave32 Architectural Mismatch (Critical for NVIDIA)**
+* [ ] RDNA2 console shaders frequently assume 64-lane wavefronts (`Wave64`), whereas NVIDIA GPUs exclusively execute 32-lane warps (`Wave32`).
+* [ ] Build a rigorous **Subgroup / Wavefront Lowering Pass** (building beyond early work in `VIvidia` and `VIctory-xmem`) that accurately emulates 64-bit ballot masks (`s_and_b64`, `v_mbcnt_lo/hi`), cross-lane swizzles (`DPP`, `DS_SWIZZLE`, `v_readlane`, `v_permlane16`), and pixel-quad helper-lane reads (`VICTORY_QUAD_GUARD`).
+* [ ] Fix divergent control-flow masks (`EXEC` mask manipulation in RDNA2) so active-lane divergence never corrupts skinning matrices (which causes missing character heads/faces and exploded meshes).
+
+
+* [ ] **3.4 Perfect Mesh Shader, Primitive Shader & Geometry Pipeline Translation**
+* [ ] Map Xbox RDNA2 **NGG (Next-Gen Geometry) / Primitive Shaders** and Amplification/Mesh shaders cleanly to PC **D3D12 Mesh Shaders (SM 6.5/6.6)** and **Vulkan `VK_EXT_mesh_shader**`.
+* [ ] Fix export-attribute packing, culling flags, and barycentric interpolation modes so dense foliage, crowds, and distant city LODs stop flickering, popping, or turning chroma-green.
+
+
+* [ ] **3.5 Exact Numeric Precision, Formats & Bindless Descriptor Parity**
+* [ ] Preserve exact **16-bit (`fp16` / `int16`)** packed math and Xbox-specific NaN/Inf clamping behaviors (`V_MAX_F32` / IEEE vs. DX9-style min/max rules) to stop black-box artifacts, broken bloom, and corrupted skyboxes.
+* [ ] Map Xbox's **raw GPU virtual-address bindless descriptors** (where shaders pull 128-bit/256-bit `T#` texture and `V#` buffer descriptors directly out of memory buffers) natively onto **SM 6.6 Dynamic Resources** (`ResourceDescriptorHeap`) and **Vulkan Descriptor Indexing / `VK_EXT_descriptor_buffer**`.
+
+
+* [ ] **3.6 Zero-Stutter Offline AOT Shader & Pipeline Caching**
+* [ ] Build a multi-threaded **Ahead-of-Time (AOT) Offline Shader & PSO Compiler** that translates and compiles all ~26,500+ shaders and known pipeline permutations *once* on first launch across all CPU cores (instead of stalling every time you enter a new district).
+* [ ] Serialize compiled DXIL/SPIR-V plus driver-specific pipeline caches (`ID3D12PipelineLibrary` / `VkPipelineCache`) to disk with automatic cache invalidation on GPU driver updates.
+* [ ] Implement **Asynchronous Non-Blocking PSO Compilation** with fallback ubershaders for any unexpected runtime permutation so frame time never spikes above 16 ms.
+
+
+
+---
+
+## Phase 4: Native Hardware Ray Tracing & BVH Reconstruction
+
+*Why it's broken now:* *GTA VI* relies heavily on RTGI, RT reflections, and RT shadows even on Series S. Xbox builds RDNA2-formatted BVH acceleration structures directly in unified memory. Trying to copy those raw BVHs or emulate ray traversal in software collapses FPS to ~1–3 FPS or crashes the GPU—especially on NVIDIA and 4K presets.
+
+* [ ] **4.1 Intercept Geometry Inputs & Rebuild Native PC Acceleration Structures**
+* [ ] Never pass Xbox RDNA2 binary BVH trees to NVIDIA or Intel RT cores (BVH memory layouts are strictly hardware-vendor proprietary).
+* [ ] Hook Xbox's **BLAS (Bottom-Level) and TLAS (Top-Level) build/update API calls** (using the leaked GDK layouts), extract the raw triangle/AABB geometry descriptors and instance transform matrices, and dispatch native PC **DXR 1.1 (`BuildRaytracingAccelerationStructure`) / Vulkan `vkCmdBuildAccelerationStructuresKHR**` calls.
+
+
+* [ ] **4.2 Translate Console Ray Instructions to Native PC `RayQuery**`
+* [ ] Lift RDNA2's hardware ray-box and ray-triangle intersection instructions (`image_bvh64_intersect_ray`) directly into native **HLSL/DXIL `RayQuery` (SM 6.5+)** or **SPIR-V `SPV_KHR_ray_query**` calls—allowing NVIDIA RT Cores and AMD RDNA2/3/4 Ray Accelerators to execute traversal in silicon at full speed.
+* [ ] Correctly map Xbox ray flags (opaque/non-opaque, backface culling, instance inclusion masks, `TMin`/`TMax`, and procedural AABB hit logic) to prevent light leaks through walls and missing reflections.
+
+
+* [ ] **4.3 Optimize Dynamic BVH Memory & Refit Throughput**
+* [ ] Implement **BLAS Compaction** (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION`) to slash BVH VRAM consumption by 40–50%—essential for keeping RT working on 8–12 GB cards.
+* [ ] Use fast **In-Place TLAS/BLAS Refits** (`PERFORM_UPDATE`) for skinned characters, cars, and foliage rather than full rebuilds every frame.
+* [ ] Pool and reuse scratch buffers across BVH builds to stop frame-to-frame VRAM fragmentation and `0x887A0006` hangs during dense cutscenes.
+
+
+* [ ] **4.4 Fix RT Lighting & Denoiser Input Parity**
+* [ ] Audit and repair the G-buffer inputs fed into RAGE 9's RTGI/reflection denoisers (world-space normals, roughness, depth history, and per-pixel motion vectors) so RT lighting looks crisp and stable instead of noisy, smeared, or dark.
+
+
+
+---
+
+## Phase 5: GPU Texture Detiling, Compression & DirectStorage I/O
+
+*Why it's broken now:* Xbox stores textures in console-specific tiled memory layouts and decompresses assets using hardware decompression blocks (`BCPack` / `Zlib` / `Kraken`). Current forks choke CPU cores detiling textures into massive RAM staging buffers, causing pop-in, stuttering while driving fast, and huge memory footprints.
+
+* [ ] **5.1 100% GPU Compute Texture Detiling**
+* [ ] Move all Xbox RDNA2 micro/macro-tiling (`AddrLib` / 64KB swizzle modes: `SW_64KB_S_X`, `SW_64KB_D_X`, `SW_64KB_R_X`) off the CPU onto a dedicated **Async Compute Detiling Shader** that uploads raw console bytes once and untiles directly inside VRAM in microseconds.
+* [ ] Support **Zero-Copy Native Swizzle Pass-Through** on AMD RDNA2/3/4 GPUs (especially under Linux RADV/Vulkan) wherever hardware tiling modes match Xbox Series X bit-for-bit.
+* [ ] Support **Compressed Block Formats (BC1–BC7)** and **3D/Volume + Array + Cubemap** detiling accurately (broken volume-texture detiling ruins volumetric clouds, fog, and LUT color grading).
+
+
+* [ ] **5.2 Hardware-Accelerated Storage & Asset Decompression**
+* [ ] Replace single-threaded or blocking Windows file-I/O shims for Xbox's **XStorage / DirectStorage** APIs with real PC **DirectStorage 1.2+ (GPU Decompression)** on Windows and `io_uring` + async multi-threaded compute decompression on Linux.
+* [ ] Implement fast GPU compute decoders for Xbox's proprietary **BCPack** texture compression (and Zlib/Kraken RPF9 streams) so high-speed driving through Vice City never triggers blank roads, missing buildings, or audio dropouts.
+
+
+* [ ] **5.3 Dynamic Streaming & Mip-Budget Controller**
+* [ ] Intercept RAGE 9's texture streaming pool allocator to dynamically scale streaming budgets and mip-bias according to detected PC VRAM (6 GB, 8 GB, 10 GB, 12 GB, 16 GB+), eliminating low-VRAM stutter without requiring users to edit cryptic config files.
+
+
+
+---
+
+## Phase 6: Xbox OS Runtime, Audio DSP, Stability & Clean 60+ FPS Unlocking
+
+*Why it's broken now:* Story progression and long-session stability are still held back by stubbed Xbox OS functions, audio thread starvation, mission-script edge cases (most verified builds are only tested to ~20% story progress), and frame-rate/animation timing bugs.
+
+* [ ] **6.1 Complete Clean-Room Game Core / GDK System Library Parity**
+* [ ] Audit every stubbed export in `kernelx`, `xgameruntime`, `xmem`, and `xuser` against the leaked GDK behavior and replace dummy `return S_OK` stubs with real implementations.
+* [ ] Fix **Xbox Thread Affinity & Core Scheduling**: Xbox assumes 7 dedicated physical cores (14 threads) on fixed CCX topology with console thread priorities. Map these intelligently to heterogeneous PC CPUs (Intel P-cores/E-cores, AMD dual-CCD X3D chips) so render and streaming threads never get stranded on slow E-cores or fight across CCDs.
+* [ ] Fix **Savegame Containers, Async Storage & Entitlement Checks** so saves never corrupt, missions transition reliably through 100% of the story, and checkpoints reload cleanly without crashing.
+
+
+* [ ] **6.2 Hardware Audio DSP (`SHAPE` / `XAudio2` / Spatial Audio) Rewrite**
+* [ ] Implement accurate software/SIMD fallbacks for Xbox's dedicated **SHAPE hardware audio decompression** (XMA2 / Opus / ADPCM) and **Project Acoustics** convolution reverb so gunfights and crowded streets don't crackle, drop voices, or stall game threads.
+* [ ] Run audio mixing threads at real-time OS priority (like `VIctory-xmem`'s PR #149) decoupled from frame-time hiccups.
+
+
+* [ ] **6.3 True 60+ FPS Unlock Without Breaking Physics or Animations**
+* [ ] Reverse-engineer RAGE 9's **internal frame-pacing, fixed-timestep physics loop, and cutscene clocks** inside the binary.
+* [ ] Eliminate hacky "animation frame-skipping" tricks (which some early builds used, making animations play back unnaturally fast); instead, patch delta-time clamping and vblank pacing cleanly so physics, driving handling, cloth/hair simulation, and AI stay 100% accurate at unlocked 60/90/120 FPS.
+
+
+* [ ] **6.4 Proper Upscaling, HUD Separation & Input Latency**
+* [ ] Intercept the **pre-HUD 3D scene buffer, depth buffer, and motion vectors** cleanly so **DLSS 3/4, FSR 3/4, and XeSS** operate with native-quality temporal anti-aliasing instead of post-process blurry scaling.
+* [ ] Composite the **UI/HUD on a separate post-interpolation plane** (preventing frame generation from warping minimaps, reticles, and subtitles, as started in `VIctory-xmem` PR #135).
+* [ ] Integrate **NVIDIA Reflex / AMD Anti-Lag 2** low-latency markers directly into the frame-submission loop, plus native raw mouse/keyboard aiming hooks (fixing deadzone/acceleration emulation artifacts) and hot-pluggable DualSense/Xbox controllers.
+
+
+
+---
+
+## Phase 7: Low-End PC Engineering (Making 6–8 GB VRAM & 16 GB RAM Smooth)
+
+*Why it's broken now:* Most builds default to heavy Series X memory/shader footprints, forcing 32 GB RAM minimums and choking 8 GB cards. Running cleanly on lower-end PCs requires hooking the engine's own scalability knobs—not just turning off random passes.
+
+* [ ] **7.1 Expose & Patch Native RAGE 9 Internal Graphics Presets**
+* [ ] Hook the engine's startup hardware detection (`XSystemGetDeviceType`) and internal `.xml` / binary config tables to expose granular PC presets (Low / Series S / Series X / Custom) for:
+* Internal dynamic resolution bounds & DRS target frametime.
+* RTGI ray count, bounce count, and reflection resolution (plus a clean **raster/probe lighting fallback** for GTX/RX cards without strong RT cores or low VRAM).
+* Shadow cascade count & resolution, volumetric cloud/fog step counts, pedestrian/vehicle density, and grass/LOD draw distances.
+
+
+
+
+* [ ] **7.2 Build a Low-Memory Asset & Shader Profile**
+* [ ] Combine **Phase 1 (zero shadow copies)** + **Phase 4.3 (BVH compaction)** + **Phase 5.1 (GPU detiling)** + **Phase 5.3 (strict mip clamping)** into a dedicated **Low-End Mode** targeting **under 12 GB System RAM** and **6–8 GB VRAM**.
+* [ ] Automatically down-select Series S shader permutations and lower-tier LOD meshes on 6–8 GB GPUs so frames stay smooth instead of thrashing over PCIe into system RAM.
+
+
+
+---
+
+## Phase 8: Ending the "Vibe-Coder" Bottleneck (Architecture, QA & Long-Term Convergence)
+
+*Why progress is fragmented right now:* Dozens of isolated forks copy-paste AI-generated patches, bloat configs with 50 contradictory environment variables, break NVIDIA while fixing AMD (or vice versa), and chase synthetic FPS numbers with frame-gen or broken lighting instead of measuring true frametime.
+
+* [ ] **8.1 Stop Fragmenting — Build One Modular, Clean-Room Core Runtime**
+* [ ] Separate the codebase into clean, swappable modules with strict trait/ABI boundaries:
+1. `pe_loader_os` (Xbox executable loader & Game Core OS shims)
+2. `uma_vmm` (Virtual Memory / Tiled Resource / ReBAR engine)
+3. `rdna2_compiler` (SSA shader lifter with dedicated Wave32 NVIDIA & Wave64 AMD backends)
+4. `gfx_backend` (Clean D3D12 Windows backend + Vulkan Linux/Windows backend — no messy `vkd3d-proton` double-translation layers where avoidable)
+5. `rt_bvh_bridge` (Native DXR / VK_KHR acceleration-structure manager)
+6. `engine_patches` (Optional RAGE 9 framerate, UI, KBM, and Series S/X preset hooks)
+
+
+
+
+* [ ] **8.2 Instrument Everything with Real GPU/CPU Profilers**
+* [ ] Embed **Tracy Profiler** (CPU threads, mutex waits, PCIe bytes copied per frame) and **PIX / Radeon GPU Profiler / Nsight Graphics** pass markers into dev builds.
+* [ ] Enforce an iron engineering rule: **no performance PR gets merged without before/after frame-time histograms (1% lows, 0.1% lows, PCIe bandwidth, VRAM/RAM peak, and GPU busy %)**—never rely on "feels smoother" or Frame-Gen FPS screenshots.
+
+
+* [ ] **8.3 Automated Visual & Stability Regression Suite**
+* [ ] Capture reference **Xbox Series X / Series S frame dumps** across 10 stress scenes (prison interior, Vice City downtown night neon/RT reflections, dense beach crowds, high-speed highway driving, foliage/swamp, cutscenes).
+* [ ] Run automated CI checks measuring **SSIM / perceptual image diff** and **shader validation** (`dxilval` / `spirv-val`) on every pull request so fixing FPS never silently breaks faces, trees, or lighting.
+
+
+* [ ] **8.4 Long-Term Endgame: Hybrid Static Recompilation**
+* [ ] Once the compatibility runtime hits 95%+ parity, transition critical hot paths (memory allocators, RAGE job-system fiber schedulers, and hardware-specific render loops) to **static recompilation / binary patching** (the route projects like `Xbox2Windows` and `mandy` are pioneering). Replacing Xbox's UMA-assuming engine loops directly at the binary level removes the final ~5–10% PC translation tax and brings performance in line with a true native PC port.
+
+
+
+---
+
+### What Happens When This List Gets Executed
+
+| Stage | Architecture State | Expected Native Performance (No Frame Gen) | RAM / VRAM Footprint | Visual & RT Parity |
+| --- | --- | --- | --- | --- |
+| **Today (Phase 1)** | Brute-force shadow copies, sync stalls, naive shader lifter, CPU detiling | 15–26 FPS (Windows) / 20–40 FPS (Linux `xmem`) | 24–40 GB RAM / 12–17 GB VRAM (Windows) | 65–85%, broken RT on most builds |
+| **After Phases 1–3** | Async pipelining, 64 KiB tiled VRAM/ReBAR, SSA Wave32/64 compiler, zero atomics | **40–65+ FPS** on mid-to-high PCs (2×–3× jump) | **12–16 GB RAM / 8–12 GB VRAM** | **90–95%+**, stutter-free AOT cache |
+| **After Phases 4–7** | Native DXR/VK BVH rebuilds, GPU detiling, DirectStorage, Series S low-end mode | **Locked 30+ FPS on 6–8 GB low-end PCs; 60–90+ FPS on RTX 4070/4080/RX 9070 class** | **10–14 GB RAM / 6–10 GB VRAM** | **~98–100% console parity** with full RT & stable full-story completion |
+
+The ceiling isn't the hardware or the programming language—it's simply that building a real virtualized console memory manager, an optimizing RDNA2-to-Wave32 shader compiler, and a native DXR BVH bridge takes **deliberate systems engineering** over months rather than overnight AI hotfixes. Once a single disciplined team completes Phases 1 through 5 in a clean backbone, the rest of the community can build on top of it and cross the finish line.n **RTX 4070 Laptop (8 GB)** can realistically hit a **locked 60 FPS with zero Frame Generation and console-level shaders/RT**—**but only at 1080p output (using DLSS Quality from ~720p internal), not native 1440p**, and only if port developers build a dedicated **Ada 8 GB optimization stack** instead of treating it like a 16 GB desktop GPU.
+
+### The Hard Silicon Reality Check First
+
+Real community tests on an **RTX 4070 Laptop 8 GB** currently top out around **15–19.5 FPS** across forks like `VIctory-Hydra` and `trustno1`, burning **5.9 GB out of 6.8 GB usable VRAM in the first 50 seconds**—so tight that even Frame Generation crashes or fails from memory pressure.
+
+To understand what is physically possible once the port is engineered properly, compare your laptop chip directly against the consoles running *GTA VI*:
+
+| Spec / Metric | Xbox Series X (*GTA VI* Native) | Xbox Series S (*GTA VI* Native) | RTX 4070 Laptop 8 GB (AD106) |
+| --- | --- | --- | --- |
+| **Internal → Output Res** | 1440p → 4K (Rockstar TAA) | 720p → 1080p (AMD FSR 4) | **~720p–800p → 1080p (DLSS)** *(target)* |
+| **Target FPS (No FG)** | 30 FPS (33.3 ms) | 30 FPS (dips to 20–25) | **60 FPS (16.67 ms)** *(target)* |
+| **Ray Tracing** | RTGI + RT Reflections (no RT Shadows) | Lower-res RTGI + RT Reflections | **Full RTGI + RT Reflections** (3rd-gen RT cores) |
+| **Usable GPU Memory** | ~13.5 GB shared (560 GB/s fast pool) | ~8 GB shared (224 GB/s fast pool) | **~6.8 GB dedicated VRAM** (after Windows DWM) |
+| **Memory Bus & L2 Cache** | 320-bit / 4 MB L2 | 128-bit / 4 MB L2 | **128-bit (256 GB/s) / 32 MB L2** |
+| **Compute & Power** | 52 RDNA2 CUs, Zen 2 CPU (CPU-capped at 30 FPS) | 20 RDNA2 CUs, Zen 2 CPU | **4,608 CUDA cores** (~40% below desktop 4070), ~100–115W cap |
+
+**Why 60 FPS no-FG is achievable at 1080p DLSS (and why native 1440p isn't):**
+
+* **You beat the consoles' CPU ceiling:** Even the PS5 Pro is locked to 30 FPS because of console CPU simulation limits. A modern mobile i7/i9 has far higher single-thread IPC and clears the 16.67 ms simulation budget once translation stalls are removed.
+* **You crush console RT hardware:** Ada Lovelace's 3rd-gen RT cores + Shader Execution Reordering (SER) + Tensor cores run RTGI and denoising vastly faster per watt than Series X's 1st-gen RDNA2 cores.
+* **Your two hard walls are 6.8 GB usable VRAM and the 128-bit (256 GB/s) bus**. Pushing native 1440p explodes G-buffer + RT BVH size past 6.8 GB, forcing Windows to spill into System RAM over PCIe (~13 GB/s)—an instant death sentence for 60 FPS. Keeping internal rendering around ~720p–800p with DLSS to 1080p stays strictly inside both your **32 MB L2 cache** and your **6.8 GB VRAM wall**, while delivering **sharper image quality and cleaner RT than Xbox Series S** and matching Series X shader fidelity at double the framerate.
+
+---
+
+## The Principal Architect's RTX 4070 Laptop (8 GB) Master Optimization Blueprint
+
+Assuming the core UMA/Async fixes from the general roadmap are built, here is **every specific engineering task** developers must execute to hit **locked 60 FPS (16.67 ms), zero Frame Gen, console-grade shaders/RT, and zero VRAM spillover** on an 8 GB Ada Lovelace laptop GPU.
+
+---
+
+### Track 1: Strict 6.2 GB VRAM Budget Engineering (Preventing the PCIe Cliff)
+
+*Why 8 GB laptops collapse today:* On Windows 11, DWM and OS overhead reserve ~1.0–1.2 GB of your 8 GB card, leaving **~6.8 GB of real usable VRAM**. Once a build asks for 6.9 GB, WDDM silently evicts textures or render targets into System RAM (~13 GB/s over PCIe instead of 256 GB/s GDDR6), tanking FPS to single digits. The port must enforce a **hard 6.2 GB ceiling** (600 MB safety buffer).
+
+| VRAM Pool | Current Fork Waste | Target 8 GB Cap | Key Mechanism |
+| --- | --- | --- | --- |
+| **Textures & Mips** | 5.5–8.0 GB (unbounded Series X pools) | **2.6 GB** | Series S/X hybrid mip clamping + GPU BCPack/BC7 |
+| **G-Buffers & Render Targets** | 2.5–4.0 GB (no aliasing, FP32 bloat) | **1.4 GB** | `ID3D12Heap` transient aliasing + FP16 packing |
+| **RT BVH & Scratch Pools** | 2.0–3.0 GB (uncompacted, duplicated) | **1.0 GB** | Mandatory BLAS compaction + shared scratch ring |
+| **Geometry, Shaders & Descriptors** | 1.5–2.5 GB (staging duplicates) | **0.8 GB** | Zero host-staging mirrors + ReBAR dynamic rings |
+| **DLSS, HUD & Swapchain** | 0.5–0.8 GB | **0.4 GB** | Compact 1080p flip-model swapchain + DLSS pool |
+| **Total Peak VRAM** | **12–18+ GB (Spills to RAM)** | **6.2 GB (Zero Spill)** | **Strict WDDM residency enforcement** |
+
+* [ ] **1.1 Implement Frame-Graph Transient Render-Target Aliasing (`CreatePlacedResource`)**
+* [ ] Current forks allocate every Xbox render target as a separate committed VRAM buffer, leaving shadow maps, G-buffers, SSAO, and post-FX buffers sitting in memory simultaneously.
+* [ ] Build a **Frame-Graph Lifetime Analyzer** that places non-overlapping render passes on the exact same `ID3D12Heap` memory offsets (e.g., shadow-map memory is instantly reused by post-processing and bloom later in the same frame), slashing render-target VRAM by **40–55%**.
+
+
+* [ ] **1.2 Aggressively Pack Render-Target Precision (Zero Visible Loss)**
+* [ ] Down-convert bloated 32-bit float intermediate buffers (`R32G32B32A32_FLOAT` / `R16G16B16A16_FLOAT` where unnecessary) to **`R11G11B10_FLOAT`** for HDR lighting/reflections and **`R10G10B10A2_UNORM`** / octahedral 16-bit encoding for G-buffer normals.
+* [ ] This single pass cuts both VRAM consumption and **128-bit memory bus pressure** by up to 50% on lighting passes.
+
+
+* [ ] **1.3 Build a Smart 8 GB Texture Streaming & Hybrid Mip Controller**
+* [ ] Hook RAGE 9's texture streaming allocator and enforce a strict **2.6 GB texture VRAM ceiling** (using `IDXGIAdapter3::QueryVideoMemoryInfo` every frame).
+* [ ] Implement **Priority-Tiered Mip Clamping**: keep full Series X Mip-0 textures on hero characters (Lucia/Jason), vehicles, weapons, and UI, while capping distant terrain/building macro-textures by 1 mip level (Series S tier)—saving ~2.5 GB of VRAM with almost zero perceptual difference at 1080p.
+* [ ] Enable **Sparse Tiled Texture Residency** (`ID3D12CommandQueue::UpdateTileMappings`) so only visible 64 KiB mip tiles of massive open-world textures occupy VRAM.
+
+
+* [ ] **1.4 Enforce WDDM Residency Pinning & Zero-Mirror Eviction**
+* [ ] Call `ID3D12Device1::SetResidencyPriority` to lock **G-buffers, RT BVHs, active shaders, and DLSS history buffers** at `D3D12_RESIDENCY_PRIORITY_MAXIMUM` so Windows *never* evicts frame-critical data over PCIe.
+* [ ] Tag background streaming textures and distant LOD meshes as `NORMAL`/`LOW` so eviction only ever touches non-critical assets cleanly.
+* [ ] Free CPU staging buffers immediately after async DMA upload—never keep duplicate copies in VRAM or System RAM.
+
+
+
+---
+
+### Track 2: Exploiting AD106's 32 MB L2 Cache to Defeat the 128-Bit Memory Bus
+
+*Why this is the secret weapon of your specific GPU:* Your RTX 4070 Laptop only has **256 GB/s** of raw VRAM bandwidth (less than half of Xbox Series X's 560 GB/s), **but it has 32 MB of on-die L2 cache**—8× larger than Series X's 4 MB L2. Naive console translations destroy L2 locality and choke on the 128-bit bus; L2-aware optimization lets the chip punch way above its bus width.
+
+* [ ] **2.1 Fuse Consecutive Compute & Post-FX Passes to Keep Data Inside 32 MB L2**
+* [ ] Identify back-to-back console compute dispatches (e.g., lighting → fog → tone-mapping → bloom downsample) where intermediate textures exceed 32 MB when written out at full resolution.
+* [ ] Reorder or tile-fuse dependent compute passes so working sets stay **under ~22–26 MB**, hitting **terabyte-per-second L2 cache bandwidth** instead of flushing out to 256 GB/s GDDR6.
+
+
+* [ ] **2.2 Preserve Ada Delta Color Compression (DCC)**
+* [ ] Many current `VIctory` forks slap `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` on almost every texture to simplify barrier translation—which **disables NVIDIA's hardware lossless memory compression (DCC)**!
+* [ ] Audit every translated render target and strip `ALLOW_UNORDERED_ACCESS` wherever a pass only uses RTV/DSV/SRV access, and match `D3D12_CLEAR_VALUE` hints to actual clear colors—instantly reclaiming **15–25% free effective memory bandwidth** on the 128-bit bus.
+
+
+* [ ] **2.3 Inject Hardware Variable Rate Shading (VRS Tier 2)**
+* [ ] Ada Lovelace has native **VRS Tier 2** (`1x2`, `2x1`, `2x2` shading rate images).
+* [ ] Generate a lightweight motion-vector + luminance-contrast VRS mask in a 0.1 ms compute pass so fast-moving periphery, skyboxes, distant foliage, and shadow edges shade at `2x2` while high-contrast faces, text, and road geometry stay crisp `1x1`—cutting pixel shader + memory bandwidth cost by **15–20%** with nearly invisible impact.
+
+
+
+---
+
+### Track 3: Ada Lovelace Wave32 Shader Compiler (Console Shaders Without the Tax)
+
+*Why NVIDIA currently bleeds FPS on translated Xbox shaders:* Xbox Series shaders are hand-tuned for AMD's 64-lane `Wave64` architecture. Current forks either brute-force 64-lane emulation on NVIDIA's 32-lane warps (destroying performance) or drop instructions (causing missing hair, broken faces, and black lighting).
+
+* [ ] **3.1 Build a Dedicated NVIDIA Wave32 Lowering Backend**
+* [ ] Stop emulating 64-lane wavefronts in slow threadgroup shared memory (`TGSM`) for shaders that don't actually cross the 32-lane boundary.
+* [ ] Run static dataflow analysis on each of the ~26,500 RDNA2 shaders:
+* Shaders with no cross-32-lane shuffles → emit pure native **Wave32 DXIL** (zero overhead).
+* Shaders using 64-bit ballot masks (`s_and_b64`, `v_mbcnt`) → lower via native 32-bit `WaveActiveBallot` paired-warp intrinsics only on the exact instructions that require 64-lane visibility.
+
+
+
+
+* [ ] **3.2 Register-Pressure Optimization for AD106's 36 Streaming Multiprocessors**
+* [ ] Naive instruction-by-instruction lifted shaders often allocate 128–255 VGPRs per thread, collapsing warp occupancy and spilling registers into slow local VRAM (killing your 128-bit bus).
+* [ ] Add LLVM/DXIL optimization passes (Dead Code Elimination, Common Subexpression Elimination, Live-Range Splitting, and Constant Folding) to drive translated shader register counts **under 64–96 registers**, maximizing Ada SM occupancy.
+
+
+* [ ] **3.3 Preserve Native `fp16` Dual-Issue Throughput**
+* [ ] Map RDNA2 packed 16-bit math instructions (`v_pk_fma_f16`, `v_pk_mul_f16`) directly to SM 6.2+ native **`float16_t` (`-enable-16bit-types`)** in DXIL rather than upcasting everything to `float32`—cutting register usage in half and letting Ada's shaders fly.
+
+
+* [ ] **3.4 Zero-Instrumentation Shaders + Offline NVIDIA Driver Binary Cache**
+* [ ] Strip all dirty-page atomic writes from GPU-private shaders (**+30–50% raw shader throughput**).
+* [ ] Pre-compile all ~26,500 translated DXIL shaders and PSOs on first launch across all CPU threads into a serialized `ID3D12PipelineLibrary` on disk so Vice City drives smoothly with **zero shader-compilation stutters**.
+
+
+
+---
+
+### Track 4: Ada 3rd-Gen RT Cores — Console RTGI & Reflections at 60 FPS
+
+*Why this matters:* *GTA VI* relies fundamentally on **RT Global Illumination (RTGI)** and **RT Reflections** for its entire visual identity—turning RT off flattens character skin and lighting. Your RTX 4070 Laptop has **3rd-gen Ada RT cores + Shader Execution Reordering (SER) + Opacity Micromaps (OMM)**, which can crush console RT *if* the port actually activates them.
+
+* [ ] **4.1 Native DXR 1.1 `RayQuery` + Mandatory NVAPI Shader Execution Reordering (SER)**
+* [ ] Rebuild Xbox BLAS/TLAS geometry natively via DXR 1.1 (`BuildRaytracingAccelerationStructure`) instead of trying to parse AMD RDNA2 BVH memory layouts.
+* [ ] Automatically inject **NVIDIA SER (`NvReorderThread`)** right before bounce-ray shading in translated RTGI and RT reflection passes. Open-world bounce rays scatter randomly across Vice City; SER sorts coherent rays in hardware on RTX 40-series GPUs, delivering **20–40% faster RT shading** for free.
+
+
+* [ ] **4.2 Opacity Micromaps (OMM) for Vice City Palm Trees, Hair & Fences**
+* [ ] Alpha-tested geometry (foliage, chain-link fences, hair strands) normally forces RT cores to exit hardware traversal and run slow any-hit shaders.
+* [ ] Convert alpha-tested masks into Ada **Opacity Micromaps (`D3D12_RAYTRACING_OPACITY_MICROMAP`)** during asset load so the RT cores resolve transparent/opaque micro-triangles directly in fixed-function silicon.
+
+
+* [ ] **4.3 Strict 1.0 GB RT Memory Budget via Compaction & Smart TLAS Culling**
+* [ ] Enable **`ALLOW_COMPACTION`** on every static world BLAS—shrinking BVH memory by **40–50%** so RT fits comfortably inside your 6.2 GB VRAM cap.
+* [ ] Use in-place **BLAS Refits (`PERFORM_UPDATE`)** for animated pedestrians and cars, share one reusable ring buffer for BVH scratch space, and cull tiny sub-pixel debris/props from the TLAS past 120–150 meters.
+
+
+* [ ] **4.4 Swap Heavy Console RT Denoisers for DLSS Ray Reconstruction (RR)**
+* [ ] Run RTGI and RT reflections at console-efficient half-res/checkerboard ray counts (matching Series X/S ray density), then bypass RAGE 9's expensive multi-pass compute denoisers and pipe raw noisy RT + G-buffer inputs directly into **NVIDIA DLSS 3.5+ Ray Reconstruction** on your 4th-gen Tensor cores.
+* [ ] **Double win:** Saves **3–5 ms of shader frame time** *and* produces cleaner, less ghosty lighting and reflections than the consoles.
+
+
+
+---
+
+### Track 5: Native DLSS Super Resolution & Reflex (Sharp 1080p at 60 FPS, Zero Frame Gen)
+
+*Why no Frame Generation:* Frame Gen adds latency, eats 400–800 MB of precious VRAM (which already broke testing on 8 GB laptops), and smears fast camera pans. Instead, use your **Tensor Cores purely for Super Resolution**.
+
+* [ ] **5.1 Hook Pre-HUD Scene Buffers & Replace Console TAA/FSR4 with DLSS Super Resolution**
+* [ ] Intercept RAGE 9's exact **camera jitter offsets, depth buffer, exposure texture, and per-pixel motion vectors** *before* Rockstar's built-in TAA/FSR4 pass and *before* 4K UI/HUD compositing.
+* [ ] Disable the console upscaler and feed **~720p internal (DLSS Quality → 1080p)** or **~626p–720p (DLSS Balanced/Quality)** straight into the latest **DLSS Transformer Super Resolution model**.
+* [ ] *Result:* You render only **~25% of the pixels of Series X's 1440p internal buffer**, keeping pixel shaders + RT inside **16.67 ms**, while DLSS reconstructs a 1080p image dramatically cleaner than Xbox Series S (720p FSR 4) and visually matching console quality—with **zero Frame Generation**.
+
+
+* [ ] **5.2 Inject NVIDIA Reflex Low-Latency Markers**
+* [ ] Hook `NvAPI_D3D12_SetSleepMode` and place `SIMULATION_START` / `RENDERSUBMIT_START` / `PRESENT_START` markers around RAGE 9's frame loop so the CPU never queues extra lag frames behind your 60 FPS target.
+
+
+
+---
+
+### Track 6: Laptop-Specific Power, Thermal & Hybrid CPU Engineering
+
+*What desktop port devs completely forget:* A desktop GPU pulls constant wattage. On a **gaming laptop**, your CPU and RTX 4070 share one cooling assembly and **NVIDIA Dynamic Boost** power envelope, and mobile RTX 4070 chips hit a voltage wall around **~100–105W** in real games. Wasting 30W on bad CPU code literally steals clock speed from your GPU and triggers thermal throttling.
+
+* [ ] **6.1 Kill CPU Spin-Waits to Protect Laptop Dynamic Boost Wattage**
+* [ ] Many current forks busy-loop (`while (!fence_complete) {}`) waiting on GPU submissions, pegging CPU cores at 100%, pulling 55–75W on the CPU, and choking the shared heatsink.
+* [ ] Replace all busy-waits with low-power OS event waits (`WaitForSingleObjectEx` / `MsgWaitForMultipleObjects` on overlapped frames). Dropping CPU power draw by **15–25W** directly unlocks **+150–250 MHz sustained GPU boost clocks** on your RTX 4070 Laptop without higher fan noise or thermal throttling.
+
+
+* [ ] **6.2 Hybrid P-Core / E-Core Thread Topology Scheduler**
+* [ ] Xbox assumes 7 identical Zen 2 cores. Modern 13th/14th-gen Intel laptop CPUs mix high-IPC **P-cores** with lower-clock **E-cores**.
+* [ ] Detect hybrid CPU topology via `GetSystemCpuSetInformation` and pin **RAGE Main Simulation, Physics, Render Thread, and DX12 Command Submission** strictly to **P-cores**, while relegating **RPF9 asset decompression, SHAPE audio DSP, and background streaming** to **E-cores**—eliminating random 40 ms frame-time spikes caused by Windows accidentally scheduling the render thread onto an E-core.
+
+
+* [ ] **6.3 Native 60 FPS Micro-Pacing & Frame-Time Stabilization**
+* [ ] Patch RAGE 9's 30 FPS console vblank cadence to a clean **60 Hz (16.67 ms)** fixed-delta timestep (preserving accurate driving physics and animations) paired with a GPU-synchronized micro-pacer so frame times stay flat instead of oscillating between 45 and 75 FPS and heating up the laptop chassis.
+
+
+
+---
+
+### Interactive Budget Check: How Your RTX 4070 Laptop 8 GB Hits 16.67 ms & 6.2 GB VRAM
+
+Use the controls below to test how the **port optimization stage**, **internal render resolution (DLSS vs. native)**, and **lighting preset** interact against your laptop's two hard ceilings: **16.67 ms (60 FPS no-FG)** and **6.8 GB usable VRAM**.
+
+---
+
+### The Bottom Line for Your 4070 Laptop
+
+Try clicking **1440p Native** vs. **1080p DLSS Quality** in the chart above even under the **Full Ada 8GB Stack**: you'll see why trying to push native 1440p on an 8 GB 128-bit mobile card trips the **6.8 GB VRAM spillover cliff**, whereas **1080p via DLSS Quality + 6.2 GB aliased VRAM + Ada SER + DLSS Ray Reconstruction** lands cleanly under **16.67 ms (~60+ FPS, zero Frame Gen)** with full console-grade shaders and cleaner RT lighting than an Xbox Series X. reeed fuuly whar its need to be read adn dotn fakek or muck up di not hallfaek code all fielk taht need cgneg code or rerite or crate ne fiel or fix thunsg adn do not stop untill u fuly donn evat single task adn syb task adn topic  nat to get fixed an do nto stop untill i reach our level thtat i want e reach do not fake do nto fuck up be seruis aboute mt tranasltion thing adn uuky code it like hero liek wiplashhit super hard siper super hard adn well in rust fuuly liek hoits need to eb fuuly cdoeo tir realadn leigit fuuly orking abovr 60 fix all isuuesthat tjis oen hae fuuly get fixed all teh way all of tehm liek samrt super human agi lvevl fix 

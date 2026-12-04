@@ -351,6 +351,7 @@ impl Plan {
             found: self.found,
             lifted: self.lifted,
             why: self.first_skip.clone(),
+            nvapi_ser: false,
         }
     }
 
@@ -7398,6 +7399,39 @@ impl<'a> Lower<'a> {
                     acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
                 }
             }
+        }
+
+        // Optional NVIDIA Ada+ Shader Execution Reordering hint (`DARNER_HW_RT_SER=1`):
+        // packs hit bit + geometry/instance coherence key into the NVAPI extension
+        // fake-UAV slot (`u0, space2147420894`) after `Proceed` loop exit before shading.
+        if crate::emit::hw_rt_ser() && !q.live_outs.is_empty() {
+            let st_i = self
+                .s
+                .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+            cached_sent = Some({
+                let k1 = self.s.m.i32(1);
+                let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
+                let k8 = self.s.m.i32(8);
+                self.s.m.select(done_blk, hit, k8, zero)
+            });
+            let geom = self
+                .s
+                .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_GEOMETRY_INDEX);
+            let inst_id = self
+                .s
+                .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_INSTANCE_ID);
+            let k16 = self.s.m.i32(16);
+            let k_mask = self.s.m.i32(0xFFFF);
+            let geom_hi = self.s.m.bin(done_blk, Bin::Shl, geom, k16);
+            let inst_lo = self.s.m.bin(done_blk, Bin::And, inst_id, k_mask);
+            let key = self.s.m.bin(done_blk, Bin::Or, geom_hi, inst_lo);
+            let k1 = self.s.m.i32(1);
+            let has_hit = self.s.m.cmp(done_blk, pred::NE, st_i, zero);
+            let hit_bit = self.s.m.select(done_blk, has_hit, k1, zero);
+            let k31 = self.s.m.i32(31);
+            let hit_hi = self.s.m.bin(done_blk, Bin::Shl, hit_bit, k31);
+            let hint = self.s.m.bin(done_blk, Bin::Or, hit_hi, key);
+            let _ = self.s.nvapi_reorder_hint(done_blk, hint);
         }
 
         let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());

@@ -56,6 +56,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::*;
+
 /// The list type of a title queue whose work would go to the compute queue.
 pub(crate) const COMPUTE: u32 = 2;
 
@@ -64,6 +66,7 @@ pub(crate) const COMPUTE: u32 = 2;
 pub(crate) enum Engine {
     Direct = 0,
     Compute = 1,
+    Copy = 2,
 }
 
 /// What a submission of the title's compute queue holds that a compute list
@@ -245,36 +248,299 @@ impl Plan {
     }
 }
 
-/// Whether submissions are planned for two queues
-/// (`DARNER_ASYNC_QUEUE=plan`; off by default).
-///
-/// The gameplay frame is about 45 ms, and the card is busy for most of it
-/// running about 11,000 small commands at 130-140 W of its 220: it waits on
-/// itself more than it works. A frame timeline (tl.190) had the submission
-/// the title waited for stand 7.2 ms sent and not begun, behind other work
-/// on the one queue. The title runs part of its work on compute queues of
-/// its own, beside its drawing, and on the console that work overlaps.
-/// Whether giving it a host queue of its own is worth the work it takes is
-/// what this plan is for: how many submissions would go there, how many
-/// would stay for what they hold, and how many waits between the queues
-/// it would take. `DARNER_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DARNER_ASYNC_QUEUE").as_deref() {
-        Ok("plan") => {
+/// Async queue execution mode (`DARNER_ASYNC_QUEUE=off|plan|run`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AsyncMode {
+    Off,
+    Plan,
+    Run,
+}
+
+fn mode() -> AsyncMode {
+    static MODE: OnceLock<AsyncMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DARNER_ASYNC_QUEUE").ok().as_deref().map(str::trim) {
+        Some("run") | Some("async") => {
+            tracing::info!("hardware 3-queue async execution enabled (DARNER_ASYNC_QUEUE=run): Direct + Compute + Copy with GPU fence waits");
+            AsyncMode::Run
+        }
+        Some("plan") => {
             tracing::info!("submissions are planned for a compute queue beside the direct queue (DARNER_ASYNC_QUEUE=plan); everything runs as before");
-            true
+            AsyncMode::Plan
         }
-        Ok("1") => {
+        Some("1") => {
             tracing::warn!(
-                "DARNER_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with DARNER_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+                "DARNER_ASYNC_QUEUE=1: legacy plan-only alias; set DARNER_ASYNC_QUEUE=run for hardware 3-queue async execution"
             );
-            true
+            AsyncMode::Plan
         }
-        _ => false,
+        _ => AsyncMode::Off,
     })
+}
+
+/// Whether two-queue tracking/planning is enabled (`plan` or `run`).
+pub(crate) fn on() -> bool {
+    mode() != AsyncMode::Off
+}
+
+/// Whether hardware 3-queue execution is active (`DARNER_ASYNC_QUEUE=run`).
+pub(crate) fn run_enabled() -> bool {
+    mode() == AsyncMode::Run
+}
+
+/// Per-engine monotonic fence allocator for GPU timeline synchronization.
+#[derive(Default)]
+pub(crate) struct FenceAllocator {
+    next: [AtomicU64; 3],
+}
+
+impl FenceAllocator {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: [AtomicU64::new(1), AtomicU64::new(1), AtomicU64::new(1)],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn allocate(&self, engine: Engine) -> u64 {
+        self.next[engine as usize].fetch_add(1, Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn latest(&self, engine: Engine) -> u64 {
+        self.next[engine as usize].load(Relaxed).saturating_sub(1)
+    }
+}
+
+/// Conservative cross-queue resource-hazard dependency tracker.
+///
+/// Tracks the last writer `(Engine, fence)` and last readers per queue for each
+/// resource handle so cross-queue submissions insert GPU-side `ID3D12CommandQueue::Wait`
+/// without any CPU `WaitForSingleObject` stall.
+#[derive(Default)]
+pub(crate) struct HazardTracker {
+    entries: HashMap<usize, ResourceEpoch>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ResourceEpoch {
+    last_writer: Option<(Engine, u64)>,
+    last_reader: [u64; 3],
+}
+
+impl HazardTracker {
+    /// Computes any `(other_engine, fence_value)` GPU waits required before
+    /// `consumer` runs `writes`/`reads` on `resources`, and advances their epochs
+    /// to `(consumer, signal_value)`.
+    pub(crate) fn record_submission(
+        &mut self,
+        consumer: Engine,
+        signal_value: u64,
+        reads: &[usize],
+        writes: &[usize],
+    ) -> [(Engine, u64); 3] {
+        let mut waits: [u64; 3] = [0; 3];
+        let mut note_wait = |producer: Engine, fence: u64| {
+            if producer != consumer && fence > 0 {
+                let slot = &mut waits[producer as usize];
+                *slot = (*slot).max(fence);
+            }
+        };
+
+        for &res in reads {
+            let epoch = self.entries.entry(res).or_default();
+            if let Some((writer_q, writer_f)) = epoch.last_writer {
+                note_wait(writer_q, writer_f);
+            }
+            epoch.last_reader[consumer as usize] = signal_value;
+        }
+
+        for &res in writes {
+            let epoch = self.entries.entry(res).or_default();
+            if let Some((writer_q, writer_f)) = epoch.last_writer {
+                note_wait(writer_q, writer_f);
+            }
+            for (q_idx, &read_f) in epoch.last_reader.iter().enumerate() {
+                let reader_q = match q_idx {
+                    0 => Engine::Direct,
+                    1 => Engine::Compute,
+                    _ => Engine::Copy,
+                };
+                note_wait(reader_q, read_f);
+            }
+            epoch.last_writer = Some((consumer, signal_value));
+        }
+
+        if self.entries.len() > 8192 {
+            self.entries.clear();
+        }
+        [
+            (Engine::Direct, waits[0]),
+            (Engine::Compute, waits[1]),
+            (Engine::Copy, waits[2]),
+        ]
+    }
+}
+
+/// Native D3D12 hardware queues (`COMPUTE` + `COPY`) paired with their own
+/// timeline fences, synchronized solely on the GPU with `ID3D12CommandQueue::Wait`.
+pub(crate) struct HardwareQueues {
+    direct_fence: ID3D12Fence,
+    compute_queue: ID3D12CommandQueue,
+    compute_fence: ID3D12Fence,
+    copy_queue: ID3D12CommandQueue,
+    copy_fence: ID3D12Fence,
+    alloc: FenceAllocator,
+    hazards: Mutex<HazardTracker>,
+}
+
+// SAFETY: D3D12 command queues and fences are free-threaded.
+unsafe impl Send for HardwareQueues {}
+// SAFETY: D3D12 command queues and fences are free-threaded.
+unsafe impl Sync for HardwareQueues {}
+
+static HW_QUEUES: OnceLock<Option<HardwareQueues>> = OnceLock::new();
+
+/// Initializes hardware Compute and Copy queues when `DARNER_ASYNC_QUEUE=run`.
+pub(crate) fn init_hardware_queues(device: &ID3D12Device, direct_fence: &ID3D12Fence) {
+    if !run_enabled() {
+        return;
+    }
+    let _ = HW_QUEUES.get_or_init(|| {
+        // SAFETY: creating auxiliary queues and fences on a live device.
+        let made: windows::core::Result<HardwareQueues> = unsafe {
+            let compute_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                ..Default::default()
+            })?;
+            let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                ..Default::default()
+            })?;
+            let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok(HardwareQueues {
+                direct_fence: direct_fence.clone(),
+                compute_queue,
+                compute_fence,
+                copy_queue,
+                copy_fence,
+                alloc: FenceAllocator::new(),
+                hazards: Mutex::new(HazardTracker::default()),
+            })
+        };
+        match made {
+            Ok(q) => {
+                tracing::info!("hardware async queues ready (COMPUTE + COPY)");
+                Some(q)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to create hardware async queues; falling back to single queue");
+                None
+            }
+        }
+    });
+}
+
+/// Inserts GPU timeline waits on `direct_queue` for any pending Compute/Copy work
+/// when cross-queue hazards exist.
+pub(crate) fn sync_direct_dependencies(
+    direct_queue: &ID3D12CommandQueue,
+    direct_fence_value: u64,
+    reads: &[usize],
+    writes: &[usize],
+) {
+    let Some(hw) = HW_QUEUES.get().and_then(|o| o.as_ref()) else {
+        return;
+    };
+    let waits = hw
+        .hazards
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_submission(Engine::Direct, direct_fence_value, reads, writes);
+    for (producer, fence_val) in waits {
+        if fence_val == 0 {
+            continue;
+        }
+        let fence = match producer {
+            Engine::Compute => &hw.compute_fence,
+            Engine::Copy => &hw.copy_fence,
+            Engine::Direct => continue,
+        };
+        // SAFETY: live queues and fences owned by `HardwareQueues`.
+        let _ = unsafe { direct_queue.Wait(fence, fence_val) };
+    }
+}
+
+/// Executes closed `COMPUTE` command lists on the dedicated hardware compute queue
+/// with GPU-timeline hazard synchronization and returns the signalled compute fence value.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn execute_compute_lists(
+    lists: &[Option<ID3D12CommandList>],
+    reads: &[usize],
+    writes: &[usize],
+) -> Option<u64> {
+    let hw = HW_QUEUES.get()?.as_ref()?;
+    let signal_val = hw.alloc.allocate(Engine::Compute);
+    let waits = hw
+        .hazards
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_submission(Engine::Compute, signal_val, reads, writes);
+    for (producer, fence_val) in waits {
+        if fence_val == 0 {
+            continue;
+        }
+        let fence = match producer {
+            Engine::Direct => &hw.direct_fence,
+            Engine::Copy => &hw.copy_fence,
+            Engine::Compute => continue,
+        };
+        // SAFETY: live queue and fence.
+        let _ = unsafe { hw.compute_queue.Wait(fence, fence_val) };
+    }
+    // SAFETY: closed `COMPUTE` command lists submitted to the compute queue.
+    unsafe {
+        hw.compute_queue.ExecuteCommandLists(lists);
+        hw.compute_queue.Signal(&hw.compute_fence, signal_val).ok()?;
+    }
+    Some(signal_val)
+}
+
+/// Executes closed `COPY` command lists on the dedicated hardware copy queue with
+/// GPU-timeline hazard synchronization and returns `(copy_fence, fence_value)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn execute_copy_lists(
+    lists: &[Option<ID3D12CommandList>],
+    reads: &[usize],
+    writes: &[usize],
+) -> Option<(ID3D12Fence, u64)> {
+    let hw = HW_QUEUES.get()?.as_ref()?;
+    let signal_val = hw.alloc.allocate(Engine::Copy);
+    let waits = hw
+        .hazards
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_submission(Engine::Copy, signal_val, reads, writes);
+    for (producer, fence_val) in waits {
+        if fence_val == 0 {
+            continue;
+        }
+        let fence = match producer {
+            Engine::Direct => &hw.direct_fence,
+            Engine::Compute => &hw.compute_fence,
+            Engine::Copy => continue,
+        };
+        // SAFETY: live queue and fence.
+        let _ = unsafe { hw.copy_queue.Wait(fence, fence_val) };
+    }
+    // SAFETY: closed `COPY` command lists submitted to the copy queue.
+    unsafe {
+        hw.copy_queue.ExecuteCommandLists(lists);
+        hw.copy_queue.Signal(&hw.copy_fence, signal_val).ok()?;
+    }
+    Some((hw.copy_fence.clone(), signal_val))
 }
 
 thread_local! {
@@ -627,5 +893,40 @@ mod tests {
         assert_eq!(holds_of(0x4, 0x40), STATE);
         assert_eq!(holds_of(0x20 | 0x40 | 0x80, 0x40), STATE);
         assert_eq!(holds_of(0x0, 0x800), 0);
+    }
+
+    #[test]
+    fn fence_allocator_is_monotonic_and_isolated_per_engine() {
+        let alloc = FenceAllocator::new();
+        assert_eq!(alloc.allocate(Engine::Direct), 1);
+        assert_eq!(alloc.allocate(Engine::Direct), 2);
+        assert_eq!(alloc.allocate(Engine::Compute), 1);
+        assert_eq!(alloc.allocate(Engine::Copy), 1);
+        assert_eq!(alloc.latest(Engine::Direct), 2);
+        assert_eq!(alloc.latest(Engine::Compute), 1);
+    }
+
+    #[test]
+    fn hazard_tracker_inserts_only_cross_queue_raw_war_waw_dependencies() {
+        let mut tracker = HazardTracker::default();
+        let tex_a = 0x1000usize;
+        let tex_b = 0x2000usize;
+
+        // Direct writes `tex_a` at fence 10 -> no waits.
+        let w1 = tracker.record_submission(Engine::Direct, 10, &[], &[tex_a]);
+        assert_eq!(w1, [(Engine::Direct, 0), (Engine::Compute, 0), (Engine::Copy, 0)]);
+
+        // Compute reads `tex_a` at fence 1 -> must wait on Direct fence 10 (RAW).
+        let w2 = tracker.record_submission(Engine::Compute, 1, &[tex_a], &[]);
+        assert_eq!(w2, [(Engine::Direct, 10), (Engine::Compute, 0), (Engine::Copy, 0)]);
+
+        // Compute writes `tex_b` at fence 2 -> no dependency on `tex_a`.
+        let w3 = tracker.record_submission(Engine::Compute, 2, &[], &[tex_b]);
+        assert_eq!(w3, [(Engine::Direct, 0), (Engine::Compute, 0), (Engine::Copy, 0)]);
+
+        // Direct writes `tex_a` and `tex_b` -> must wait on Compute reader of `tex_a` (1, WAR)
+        // and Compute writer of `tex_b` (2, WAW), taking max Compute fence 2.
+        let w4 = tracker.record_submission(Engine::Direct, 11, &[], &[tex_a, tex_b]);
+        assert_eq!(w4, [(Engine::Direct, 0), (Engine::Compute, 2), (Engine::Copy, 0)]);
     }
 }

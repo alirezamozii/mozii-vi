@@ -4259,3 +4259,21 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn native_fp16_vop3p_validates_and_runs_with_sfi0_flag() {
+    let old = super::TEST_SHADER_FP16.replace(Some(true));
+    // v_pk_add_f16 v0, 0x3118, v1 op_sel_hi:[0,1]
+    let shader = build_valu_cs(&[0xcc0f4000, 0x120202f8]);
+    super::TEST_SHADER_FP16.set(old);
+
+    let c = crate::dxbc::Container::parse(&shader.dxil).expect("container");
+    let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0");
+    let flags = u64::from_le_bytes(sfi0.data[..8].try_into().expect("8 bytes"));
+    assert_ne!(flags & 0x80_0000, 0, "NATIVE_LOW_PRECISION set in SFI0");
+
+    run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+        assert_eq!(got, 0x3118_3118, "{backend}: native fp16 packed add");
+    });
+}
+

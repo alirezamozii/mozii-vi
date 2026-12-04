@@ -78,6 +78,10 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// High-VGPR-pressure rematerialization (sinks cheap constant/bitcast/cbuf ops
+/// into dominating use blocks when cross-block live values exceed threshold).
+/// Enabled via `DARNER_SHADER_REMAT=1` or explicit `REMAT` bit.
+pub const REMAT: u32 = 512;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
@@ -85,6 +89,16 @@ pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one, [`WIDE`] too
 /// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
 pub const DEFAULT: u32 = ALL;
+
+/// Threshold of simultaneously live cross-block SSA values above which
+/// [`Module::rematerialize_high_pressure`] sinks cheap ops to curb VGPR spills.
+pub const REMAT_LIVE_THRESHOLD: usize = 64;
+
+/// `DARNER_SHADER_REMAT=1` (off by default).
+pub(crate) fn remat_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_SHADER_REMAT").is_some_and(|v| v == "1"))
+}
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -116,6 +130,8 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// DXR 1.1 inline ray tracing (`RayQuery`, `DARNER_HW_RT`).
     pub raytracing_tier_1_1: bool,
+    /// Native 16-bit low-precision (`half`) instructions (`DARNER_SHADER_FP16`).
+    pub native_low_precision: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -492,6 +508,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & REMAT != 0 || (passes != 0 && remat_env_enabled()) {
+            self.rematerialize_high_pressure(REMAT_LIVE_THRESHOLD);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1434,8 +1453,35 @@ impl Module {
                         }
                         None
                     }
+                    Cast::FpTrunc | Cast::FpExt => {
+                        if from == ty {
+                            return Some(x);
+                        }
+                        if op == Cast::FpTrunc
+                            && let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
+                        None
+                    }
                     _ => None,
                 }
+            }
+            // SROA / scalar aggregate collapse: Extract from Undef or Constant Aggregate.
+            Op::Extract(agg, idx) => {
+                if let V::Const(c) = agg {
+                    match &self.consts[c as usize].1 {
+                        Const::Undef => return Some(self.undef(ty)),
+                        Const::Aggregate(fields) => {
+                            if let Some(&elem_c) = fields.get(idx as usize) {
+                                return Some(V::Const(elem_c));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -3667,6 +3713,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let half = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Half;
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -3695,7 +3742,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_low_precision |= half(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.native_low_precision |= half(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -3820,6 +3872,261 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+
+    /// Counts distinct instruction values defined in earlier blocks that remain
+    /// live across any block boundary (an upper bound on cross-block VGPR pressure).
+    pub(crate) fn cross_block_live_values(&self) -> usize {
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                def_block[id as usize] = b;
+            }
+        }
+        let mut live = std::collections::HashSet::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && def_block[src as usize] != b
+                        && def_block[src as usize] != usize::MAX
+                    {
+                        live.insert(src);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(cond, _, _)) = blk.term
+                && let V::Inst(src) = cond
+                && def_block[src as usize] != b
+                && def_block[src as usize] != usize::MAX
+            {
+                live.insert(src);
+            }
+        }
+        live.len()
+    }
+
+    /// [`REMAT`]: when cross-block live value count exceeds `threshold`,
+    /// clones cheap pure instructions (`Cast`, `Extract`, `Bin` with const
+    /// operands) into downstream consumer blocks when all external uses live in
+    /// one block and all operands already dominate it, shrinking live ranges.
+    pub(crate) fn rematerialize_high_pressure(&mut self, threshold: usize) -> bool {
+        if self.cross_block_live_values() <= threshold {
+            return false;
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                def_block[id as usize] = b;
+            }
+        }
+        let mut ext_uses: HashMap<u32, HashMap<usize, Vec<u32>>> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && def_block[src as usize] != b
+                        && def_block[src as usize] != usize::MAX
+                    {
+                        ext_uses.entry(src).or_default().entry(b).or_default().push(id);
+                    }
+                });
+            }
+            for &phi_id in &blk.phis {
+                for_each_operand(&self.insts[phi_id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        ext_uses.remove(&src);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                ext_uses.remove(&src);
+            }
+        }
+        let mut changed = false;
+        let mut remat_candidates: Vec<u32> = ext_uses.keys().copied().collect();
+        remat_candidates.sort_unstable();
+        for src in remat_candidates {
+            let Some(by_block) = ext_uses.get(&src) else {
+                continue;
+            };
+            if by_block.len() != 1 {
+                continue;
+            }
+            let (&dst_b, consumers) = by_block.iter().next().expect("checked len == 1");
+            if consumers.is_empty() {
+                continue;
+            }
+            let op = self.insts[src as usize].op.clone();
+            let ty = self.insts[src as usize].ty;
+            let src_def_b = def_block[src as usize];
+            let cheap_pure = match &op {
+                Op::Cast(
+                    Cast::Bitcast | Cast::ZExt | Cast::SExt | Cast::Trunc | Cast::FpTrunc | Cast::FpExt,
+                    x,
+                ) => !matches!(x, V::Inst(xi) if def_block[*xi as usize] == src_def_b),
+                Op::Bin(_, a, b) => matches!((a, b), (V::Const(_), _) | (_, V::Const(_)))
+                    && !matches!(a, V::Inst(ai) if def_block[*ai as usize] == src_def_b)
+                    && !matches!(b, V::Inst(bi) if def_block[*bi as usize] == src_def_b),
+                Op::Extract(agg, _) => {
+                    !matches!(agg, V::Inst(ai) if def_block[*ai as usize] == src_def_b)
+                }
+                _ => false,
+            };
+            if !cheap_pure {
+                continue;
+            }
+            let clone_id = self.insts.len() as u32;
+            self.insts.push(super::Inst { ty, op });
+            self.blocks[dst_b].body.insert(0, clone_id);
+            let old_v = V::Inst(src);
+            let new_v = V::Inst(clone_id);
+            for &cid in consumers {
+                map_operands(&mut self.insts[cid as usize].op, |v| if v == old_v { new_v } else { v });
+            }
+            def_block.push(dst_b);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Runtime CBV constant specialization (`DARNER_CB_SPECIALIZE=1`):
+    /// replaces extracts from constant-index `cbufferLoadLegacy` calls whose
+    /// `(slot, dword_offset)` matches `known_cbv_words` with immediate literals,
+    /// folds constant `Cmp`/`Bin`/`Select`/`CondBr` chains, and prunes dead
+    /// branches and blocks. Returns `(folded_loads, pruned_branches)`.
+    pub(crate) fn specialize_cbv_words(&mut self, known_cbv_words: &[(u8, u32, u32)]) -> (u32, u32) {
+        if known_cbv_words.is_empty() {
+            return (0, 0);
+        }
+        let lookup: HashMap<(u8, u32), u32> =
+            known_cbv_words.iter().map(|&(s, d, v)| ((s, d), v)).collect();
+
+        // Map handle instruction -> constant buffer slot ID.
+        let mut cbuf_handles: HashMap<u32, u8> = HashMap::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op {
+                    let fname = &self.funcs[*f as usize].name;
+                    if fname == "dx.op.createHandle"
+                        && args.len() >= 4
+                        && self.int_value(args[1]) == Some(2)
+                        && let Some(slot) = self.int_value(args[2]).and_then(|s| u8::try_from(s).ok())
+                    {
+                        cbuf_handles.insert(id, slot);
+                    } else if fname == "dx.op.createHandleFromBinding"
+                        && args.len() >= 3
+                        && let Some(slot) = self.int_value(args[2]).and_then(|s| u8::try_from(s).ok())
+                    {
+                        if let V::Const(ci) = args[1]
+                            && let Const::Aggregate(elems) = &self.consts[ci as usize].1
+                            && elems.len() >= 4
+                            && let Const::Int(13) = self.consts[elems[3] as usize].1
+                        {
+                            cbuf_handles.insert(id, slot);
+                        }
+                    } else if fname == "dx.op.annotateHandle"
+                        && !args.is_empty()
+                        && let V::Inst(h) = args[1]
+                        && let Some(&slot) = cbuf_handles.get(&h)
+                    {
+                        cbuf_handles.insert(id, slot);
+                    }
+                }
+            }
+        }
+        if cbuf_handles.is_empty() {
+            return (0, 0);
+        }
+
+        // Map `cbufferLoadLegacy` instruction -> `(slot, base_dword)`.
+        let mut cb_loads: HashMap<u32, (u8, u32)> = HashMap::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                    && args.len() >= 3
+                    && let V::Inst(h) = args[1]
+                    && let Some(&slot) = cbuf_handles.get(&h)
+                    && let Some(row) = self.int_value(args[2]).and_then(|r| u32::try_from(r).ok())
+                {
+                    cb_loads.insert(id, (slot, row * 4));
+                }
+            }
+        }
+        if cb_loads.is_empty() {
+            return (0, 0);
+        }
+
+        let float_ty = self.float();
+        let mut replacements: HashMap<u32, V> = HashMap::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(load_id), comp) = self.insts[id as usize].op
+                    && let Some(&(slot, base_dword)) = cb_loads.get(&load_id)
+                    && let Some(&val) = lookup.get(&(slot, base_dword + comp))
+                {
+                    let c = if self.insts[id as usize].ty == float_ty {
+                        self.f32(val)
+                    } else {
+                        self.i32(val)
+                    };
+                    replacements.insert(id, c);
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return (0, 0);
+        }
+        let folded_loads = replacements.len() as u32;
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| match v {
+                V::Inst(id) => replacements.get(&id).copied().unwrap_or(v),
+                other => other,
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(V::Inst(id), t, f)) = blk.term
+                && let Some(&c) = replacements.get(&id)
+            {
+                blk.term = Some(Term::CondBr(c, t, f));
+            }
+        }
+
+        // Simplify constant folds, then collapse constant `CondBr`s until stable.
+        let mut pruned_branches = 0u32;
+        loop {
+            self.optimise(FOLD | DEAD);
+            let mut br_folded = false;
+            let mut dropped_edges: Vec<(usize, usize)> = Vec::new();
+            for (b, blk) in self.blocks.iter_mut().enumerate() {
+                if let Some(Term::CondBr(V::Const(ci), t, f)) = blk.term
+                    && let Const::Int(cond_val) = self.consts[ci as usize].1
+                {
+                    let take_true = cond_val != 0;
+                    let (kept, dropped) = if take_true { (t, f) } else { (f, t) };
+                    blk.term = Some(Term::Br(kept));
+                    if kept != dropped {
+                        dropped_edges.push((b, dropped));
+                    }
+                    pruned_branches += 1;
+                    br_folded = true;
+                }
+            }
+            for (src_b, dst_b) in dropped_edges {
+                let phis = self.blocks[dst_b].phis.clone();
+                for phi_id in phis {
+                    if let Op::Phi(entries) = &mut self.insts[phi_id as usize].op {
+                        entries.retain(|&(_, pred_b)| pred_b != src_b);
+                    }
+                }
+            }
+            if !br_folded {
+                break;
+            }
+        }
+        self.optimise(FOLD | CFG | DEAD);
+        (folded_loads, pruned_branches)
     }
 }
 
@@ -8232,5 +8539,58 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn rematerialize_high_pressure_shrinks_cross_block_live_values() {
+        let mut k = kit();
+        let b2 = k.m.new_block();
+        let k0 = k.m.i32(0);
+        let k7 = k.m.i32(7);
+        // Fan out > REMAT_LIVE_THRESHOLD cheap constant-offset arithmetic values across
+        // the branch into `b2` where they are reduced.
+        let mut wide_vals = Vec::new();
+        for idx in 1..=72u32 {
+            let c = k.m.i32(idx);
+            let shifted = k.m.bin(k.b, Bin::Add, k0, c);
+            wide_vals.push(shifted);
+        }
+        k.m.terminate(k.b, Term::Br(b2));
+        let mut acc = k7;
+        for v in wide_vals {
+            acc = k.m.bin(b2, Bin::Xor, acc, v);
+        }
+        k.m.call(b2, k.writes, vec![acc, k0]);
+        k.m.terminate(b2, Term::Ret);
+        let before = k.m.cross_block_live_values();
+        assert!(before > REMAT_LIVE_THRESHOLD);
+        let changed = k.m.rematerialize_high_pressure(REMAT_LIVE_THRESHOLD);
+        assert!(changed);
+        assert!(k.m.cross_block_live_values() < before);
+    }
+
+    #[test]
+    fn simplify_sroa_extract_and_fp16_roundtrip() {
+        let mut k = kit();
+        let f16 = k.m.half();
+        let f32t = k.m.float();
+        let agg_ty = k.m.named_struct("pair", vec![f16, f16]);
+        let h_a = k.m.f16(0x3C00);
+        let h_b = k.m.f16(0x4000);
+        let agg = k.m.aggregate(agg_ty, &[h_a, h_b]);
+        let ext = k.m.extract(k.b, agg, 1);
+        let up = k.m.cast(k.b, Cast::FpExt, ext, f32t);
+        let down = k.m.cast(k.b, Cast::FpTrunc, up, f16);
+        let back = k.m.cast(k.b, Cast::Bitcast, down, k.m.int(16));
+        let back32 = k.m.cast(k.b, Cast::ZExt, back, k.m.int(32));
+        k.m.call(k.b, k.writes, vec![back32, k.m.i32(0)]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(FOLD | DEAD);
+        // `Extract(Aggregate(h_a, h_b), 1)` collapses to `h_b` and `FpTrunc(FpExt(x))` collapses to `x`.
+        let has_fp_ext = k.m.blocks[k.b]
+            .body
+            .iter()
+            .any(|&id| matches!(k.m.insts[id as usize].op, Op::Cast(Cast::FpExt | Cast::FpTrunc, _)));
+        assert!(!has_fp_ext, "redundant FpTrunc(FpExt(h)) must fold away");
     }
 }

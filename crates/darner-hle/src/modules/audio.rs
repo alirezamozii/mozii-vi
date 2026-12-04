@@ -927,11 +927,31 @@ fn wake_decoder() {
                 .name("darner XMA decoder".into())
                 .spawn(move || {
                     #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadInformation, SetThreadPriority,
+                            THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                            THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+                        };
+                        let keep = THREAD_POWER_THROTTLING_STATE {
+                            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                            StateMask: 0,
+                        };
+                        // SAFETY: this thread's own power-throttling state and priority.
+                        unsafe {
+                            SetThreadInformation(
+                                GetCurrentThread(),
+                                ThreadPowerThrottling,
+                                (&raw const keep).cast(),
+                                size_of_val(&keep) as u32,
+                            );
+                            if priority != 0 {
+                                SetThreadPriority(GetCurrentThread(), priority);
+                            }
+                        }
                     }
+                    let _mmcss = MmcssGuard::enter_pro_audio();
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
@@ -943,6 +963,77 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+/// `DARNER_AUDIO_MMCSS` (default on unless `"0"`): registers the XMA audio
+/// thread with Windows Multimedia Class Scheduler Service (`avrt.dll`,
+/// `"Pro Audio"`) for glitch-free real-time scheduling on hybrid P/E CPUs.
+fn mmcss_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// RAII handle for an active Windows MMCSS (`avrt.dll`) `"Pro Audio"` task.
+struct MmcssGuard {
+    #[cfg(windows)]
+    handle: *mut c_void,
+    #[cfg(windows)]
+    revert: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+}
+
+impl MmcssGuard {
+    fn enter_pro_audio() -> Option<Self> {
+        if !mmcss_enabled(std::env::var("DARNER_AUDIO_MMCSS").ok().as_deref()) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            let dll: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+            // SAFETY: NUL-terminated System32 DLL name.
+            let module = unsafe { LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: live module handle and NUL-terminated Win32 export names.
+            let set_fn = unsafe { GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) }?;
+            // SAFETY: as above.
+            let rev_fn = unsafe { GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast()) };
+            // SAFETY: signature matches Microsoft `avrt.h` `AvSetMmThreadCharacteristicsW`.
+            let set_mm: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void =
+                unsafe { std::mem::transmute(set_fn) };
+            let revert: Option<unsafe extern "system" fn(*mut c_void) -> i32> = rev_fn.map(|f| {
+                // SAFETY: signature matches Microsoft `avrt.h` `AvRevertMmThreadCharacteristics`.
+                unsafe { std::mem::transmute(f) }
+            });
+            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut task_index = 0u32;
+            // SAFETY: NUL-terminated UTF-16 task name and valid out u32.
+            let handle = unsafe { set_mm(task.as_ptr(), &mut task_index) };
+            if handle.is_null() {
+                return None;
+            }
+            tracing::info!(task_index, "XMA decoder registered with Windows MMCSS (Pro Audio)");
+            Some(Self { handle, revert })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.handle.is_null()
+            && let Some(revert) = self.revert
+        {
+            // SAFETY: handle returned by `AvSetMmThreadCharacteristicsW`.
+            unsafe { revert(self.handle) };
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1806,5 +1897,13 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+
+    #[test]
+    fn mmcss_env_defaults_on_and_honors_disable() {
+        assert!(mmcss_enabled(None));
+        assert!(mmcss_enabled(Some("1")));
+        assert!(!mmcss_enabled(Some("0")));
+        assert!(!mmcss_enabled(Some(" 0 ")));
     }
 }

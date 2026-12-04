@@ -601,6 +601,38 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
     }
 }
 
+/// Hardware prerequisite audit for 8 GB NVIDIA RTX 40/50 Ada laptops:
+/// flags missing Resizable BAR, disabled HAGS, single-channel RAM, or
+/// Optimus iGPU copy-through (MUX switch not in dGPU-only mode).
+pub fn audit_ada_8gb_prerequisites(
+    hw: &Hardware,
+    dual_channel_ram: Option<bool>,
+    mux_dgpu_only: Option<bool>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if hw.rebar == ResizableBar::Off {
+        warnings.push(
+            "Resizable BAR is OFF: enable Above 4G Decoding + ReBAR in BIOS to unlock GPU upload heaps and cut PCIe staging overhead.".to_owned(),
+        );
+    }
+    if hw.hags == Some(false) {
+        warnings.push(
+            "Hardware-Accelerated GPU Scheduling (HAGS) is OFF: enable it in Windows Graphics Settings for optimal scheduling and DLSS Frame Generation.".to_owned(),
+        );
+    }
+    if dual_channel_ram == Some(false) {
+        warnings.push(
+            "Single-channel system RAM detected: install a matched second SO-DIMM for dual-channel bandwidth (prevents CPU streaming and asset-copy bottlenecks).".to_owned(),
+        );
+    }
+    if mux_dgpu_only == Some(false) {
+        warnings.push(
+            "Laptop MUX switch is in Hybrid/Optimus mode: switch to Discrete-GPU-Only mode in BIOS/Armoury Crate to save 5-12% FPS and 1 frame of display latency.".to_owned(),
+        );
+    }
+    warnings
+}
+
 /// The memory play-rig keeps for DLSS frame generation (`$FrameGenVramMB`, 2300 MB).
 const FRAMEGEN_VRAM_MB: u64 = 2300;
 
@@ -1807,5 +1839,22 @@ DARNER_PANEL=1
                 .iter()
                 .any(|n| n.starts_with("Resizable BAR on:"))
         );
+    }
+
+    #[test]
+    fn ada_8gb_prerequisite_audit_flags_missing_hardware_toggles() {
+        let mut hw = pc("NVIDIA GeForce RTX 4070 Laptop GPU", NVIDIA, 7_400, 1080, 144);
+        hw.rebar = ResizableBar::On;
+        hw.hags = Some(true);
+        assert!(audit_ada_8gb_prerequisites(&hw, Some(true), Some(true)).is_empty());
+
+        hw.rebar = ResizableBar::Off;
+        hw.hags = Some(false);
+        let warnings = audit_ada_8gb_prerequisites(&hw, Some(false), Some(false));
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings.iter().any(|w| w.contains("Resizable BAR")));
+        assert!(warnings.iter().any(|w| w.contains("HAGS")));
+        assert!(warnings.iter().any(|w| w.contains("Single-channel")));
+        assert!(warnings.iter().any(|w| w.contains("MUX switch")));
     }
 }

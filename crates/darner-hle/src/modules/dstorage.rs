@@ -446,22 +446,30 @@ enum Io {
     Overlapped,
     /// `direct`: a handle for each worker, past the host's file cache.
     Direct,
+    /// `ioring`: Windows 11 22H2+ batched kernel IoRing (`kernelbase.dll`),
+    /// falling back to overlapped Win32 reads on older builds or unsupported files.
+    IoRing,
     /// `windows`: experimental PC DirectStorage, with Win32 fallback.
     Windows,
 }
 
 impl Io {
+    fn parse_env(value: Option<&str>) -> Io {
+        match value.map(str::trim) {
+            Some("one") => Io::One,
+            Some("handles") => Io::Handles,
+            Some("overlapped") => Io::Overlapped,
+            Some("direct") => Io::Direct,
+            Some("ioring") => Io::IoRing,
+            Some("windows") => Io::Windows,
+            _ => Io::DEFAULT,
+        }
+    }
+
     fn chosen() -> Io {
         static CHOSEN: OnceLock<Io> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
-            let io = match std::env::var("DARNER_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok("one") => Io::One,
-                Ok("handles") => Io::Handles,
-                Ok("overlapped") => Io::Overlapped,
-                Ok("direct") => Io::Direct,
-                Ok("windows") => Io::Windows,
-                _ => Io::DEFAULT,
-            };
+            let io = Io::parse_env(std::env::var("DARNER_DSTORAGE_IO").ok().as_deref());
             tracing::info!(?io, "dstorage: how files are read (DARNER_DSTORAGE_IO)");
             io
         })
@@ -484,7 +492,7 @@ impl Files {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
-            Io::Overlapped => 1,
+            Io::Overlapped | Io::IoRing => 1,
             Io::Handles | Io::Direct | Io::Windows => workers,
         };
         Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
@@ -582,7 +590,7 @@ impl Files {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles | Io::Windows => 0,
-            Io::Overlapped => FILE_FLAG_OVERLAPPED,
+            Io::Overlapped | Io::IoRing => FILE_FLAG_OVERLAPPED,
             Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
         };
         let other = match self.others.len() {
@@ -590,10 +598,180 @@ impl Files {
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
         match (other, self.io) {
+            (Some(file), Io::IoRing) => read_ioring_or_fallback(file, out, offset),
             (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
             (Some(file), Io::Direct) => read_direct(file, out, offset),
             (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
         }
+    }
+}
+
+/// Dynamic Windows 11 `IoRing` API bindings (`kernelbase.dll`) so `darner`
+/// runs cleanly on both Windows 10 and Windows 11 22H2+ without hard linking.
+mod ioring_api {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    pub const IORING_VERSION_3: u32 = 300;
+    pub const IORING_REF_RAW: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct IoRingCreateFlags {
+        pub required: u32,
+        pub advisory: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct IoRingHandleRef {
+        pub kind: u32,
+        pub handle: HANDLE,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct IoRingBufferRef {
+        pub kind: u32,
+        pub address: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct IoRingCqe {
+        pub user_data: usize,
+        pub result_code: i32,
+        pub information: usize,
+    }
+
+    pub type CreateIoRingFn = unsafe extern "system" fn(u32, IoRingCreateFlags, u32, u32, *mut *mut c_void) -> i32;
+    pub type BuildIoRingReadFileFn = unsafe extern "system" fn(
+        *mut c_void,
+        IoRingHandleRef,
+        IoRingBufferRef,
+        u32,
+        u64,
+        usize,
+        u32,
+    ) -> i32;
+    pub type SubmitIoRingFn = unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32) -> i32;
+    pub type PopIoRingCompletionFn = unsafe extern "system" fn(*mut c_void, *mut IoRingCqe) -> i32;
+    pub type CloseIoRingFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    pub struct Api {
+        pub create: CreateIoRingFn,
+        pub build_read: BuildIoRingReadFileFn,
+        pub submit: SubmitIoRingFn,
+        pub pop: PopIoRingCompletionFn,
+        pub close: CloseIoRingFn,
+    }
+
+    // SAFETY: exported kernelbase.dll function pointers are process-wide and immutable.
+    unsafe impl Send for Api {}
+    // SAFETY: as above.
+    unsafe impl Sync for Api {}
+
+    pub fn load() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| {
+            let name: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
+            // SAFETY: NUL-terminated system DLL already loaded into every Win32 process.
+            let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+            if module.is_null() {
+                return None;
+            }
+            let sym = |n: &std::ffi::CStr| -> Option<*const c_void> {
+                // SAFETY: live module handle and NUL-terminated symbol name.
+                unsafe { GetProcAddress(module, n.as_ptr().cast()) }.map(|f| f as *const c_void)
+            };
+            // SAFETY: symbol names match Microsoft `ioringapi.h` C ABI signatures.
+            unsafe {
+                Some(Api {
+                    create: std::mem::transmute(sym(c"CreateIoRing")?),
+                    build_read: std::mem::transmute(sym(c"BuildIoRingReadFile")?),
+                    submit: std::mem::transmute(sym(c"SubmitIoRing")?),
+                    pop: std::mem::transmute(sym(c"PopIoRingCompletion")?),
+                    close: std::mem::transmute(sym(c"CloseIoRing")?),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    /// Thread-local IoRing handle reused across batched reads on each dstorage worker.
+    pub struct WorkerRing {
+        ring: *mut c_void,
+        api: &'static Api,
+    }
+
+    impl WorkerRing {
+        pub fn new() -> Option<Self> {
+            let api = load()?;
+            let mut ring = std::ptr::null_mut();
+            // SAFETY: valid version/flags and out pointer.
+            let hr = unsafe { (api.create)(IORING_VERSION_3, IoRingCreateFlags::default(), 64, 64, &mut ring) };
+            if hr < 0 || ring.is_null() {
+                return None;
+            }
+            Some(Self { ring, api })
+        }
+
+        pub fn read_file(&self, handle: HANDLE, out: &mut [u8], offset: u64) -> Result<usize, i32> {
+            let len = u32::try_from(out.len()).map_err(|_| E_INVALIDARG)?;
+            let href = IoRingHandleRef { kind: IORING_REF_RAW, handle };
+            let bref = IoRingBufferRef { kind: IORING_REF_RAW, address: out.as_mut_ptr().cast() };
+            // SAFETY: `out` stays pinned and valid until `SubmitIoRing` + `PopIoRingCompletion` finish.
+            let hr = unsafe { (self.api.build_read)(self.ring, href, bref, len, offset, 1, 0) };
+            if hr < 0 {
+                return Err(hr);
+            }
+            let mut submitted = 0u32;
+            // SAFETY: wait for the single queued completion (1) with infinite timeout.
+            let hr = unsafe { (self.api.submit)(self.ring, 1, u32::MAX, &mut submitted) };
+            if hr < 0 {
+                return Err(hr);
+            }
+            let mut cqe = IoRingCqe::default();
+            // SAFETY: pop the completed CQE into valid stack storage.
+            let hr = unsafe { (self.api.pop)(self.ring, &mut cqe) };
+            if hr < 0 {
+                return Err(hr);
+            }
+            if cqe.result_code < 0 {
+                return Err(cqe.result_code);
+            }
+            Ok(cqe.information)
+        }
+    }
+
+    impl Drop for WorkerRing {
+        fn drop(&mut self) {
+            if !self.ring.is_null() {
+                // SAFETY: handle returned by `CreateIoRing`.
+                unsafe { (self.api.close)(self.ring) };
+            }
+        }
+    }
+
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+}
+
+/// Reads via the thread-local Windows 11 `IoRing` when available, transparently
+/// falling back to `read_overlapped` on unsupported builds or buffers > 4 GiB.
+fn read_ioring_or_fallback(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    thread_local! {
+        static RING: OnceLock<Option<ioring_api::WorkerRing>> = const { OnceLock::new() };
+    }
+    let res = RING.with(|cell| {
+        let ring = cell.get_or_init(ioring_api::WorkerRing::new).as_ref()?;
+        Some(ring.read_file(file.as_raw_handle(), out, offset))
+    });
+    match res {
+        Some(Ok(n)) => Ok(n),
+        _ => read_overlapped(file, out, offset),
     }
 }
 
@@ -4691,5 +4869,15 @@ mod abi {
             destination_size: 32, filename: 36, file_offset: 560, source: 568,
             source_size: 576, tag: 584, name: 592,
         });
+    }
+
+    #[test]
+    fn io_mode_parses_ioring_and_abi_structs_are_compact() {
+        assert_eq!(Io::parse_env(Some("ioring")), Io::IoRing);
+        assert_eq!(Io::parse_env(Some(" direct ")), Io::Direct);
+        assert_eq!(Io::parse_env(Some("overlapped")), Io::Overlapped);
+        assert_eq!(Io::parse_env(Some("unknown")), Io::DEFAULT);
+        assert_eq!(size_of::<ioring_api::IoRingCreateFlags>(), 8);
+        assert_eq!(size_of::<ioring_api::IoRingCqe>(), 24);
     }
 }

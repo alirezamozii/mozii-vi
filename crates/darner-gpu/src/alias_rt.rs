@@ -14,7 +14,9 @@
 //! physical `(section, page_index)`, matching console VRAM usage while emitting
 //! D3D12 aliasing barriers on write transitions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -92,6 +94,19 @@ pub(crate) fn strict() -> bool {
     mode() == 2
 }
 
+/// (`DARNER_ALIAS_PERSIST_GUARD=0` to disable): blacklists any RT/depth target
+/// observed being read in Frame N+1 before a clear or write after another
+/// alias wrote its physical tiles, persisting its signature to
+/// `<cache_dir>/alias-exclusions.txt`. Defaults ON in strict mode (`=2`).
+pub(crate) fn persist_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DARNER_ALIAS_PERSIST_GUARD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => strict(),
+    })
+}
+
 /// Mode 2: a depth texture the title also writes through unordered access
 /// (whose colour twin the shaders write) is aliased too. Its twin copies
 /// are uses of it in GPU order, as the title's: the twin is copied into it
@@ -106,6 +121,24 @@ pub(crate) fn strict() -> bool {
 pub(crate) fn depth_twins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     strict() && *ON.get_or_init(|| std::env::var("DARNER_ALIAS_DEPTH_TWINS").as_deref() != Ok("0"))
+}
+
+/// `DARNER_ALIAS_KEEP_PARTIAL=1`: in mode 2, when an aliased render target or
+/// depth texture still owns at least one of its pages (another texture only
+/// overwrote a subset of its pages, where the console kept the remaining pages)
+/// or was read earlier in the same command list before being written, emit the
+/// D3D12 aliasing barrier without `DiscardResource` so the retained pages are
+/// not wiped.
+pub(crate) fn keep_partial() -> bool {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *EXPLICIT.get_or_init(|| match std::env::var("DARNER_ALIAS_KEEP_PARTIAL").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => crate::autotune::on(),
+    }
 }
 
 /// `DARNER_ALIAS_CHECK`: 0 off; `1` checks one aliased texture in
@@ -528,9 +561,12 @@ pub(crate) enum Refusal {
     /// rest of those: memory in no view, the title's own, which no other
     /// texture shares on the console either).
     TwoSections,
+    /// Detected as read across frame boundaries before being cleared/written
+    /// while another alias shared its tiles; persisted in `alias-exclusions.txt`.
+    CrossFramePersistent,
 }
 
-const REFUSALS: usize = 12;
+const REFUSALS: usize = 13;
 const REFUSAL_NAMES: [&str; REFUSALS] = [
     "shape",
     "not-shared",
@@ -544,6 +580,7 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
     "heap",
     "single-view",
     "two-sections",
+    "cross-frame-persistent",
 ];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 /// The title's bytes of the textures refused, by reason.
@@ -553,6 +590,193 @@ static REFUSED_BYTES: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFU
 pub(crate) fn refuse(why: Refusal, bytes: u64) {
     REFUSED[why as usize].fetch_add(1, Ordering::Relaxed);
     REFUSED_BYTES[why as usize].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Computes a stable 64-bit signature for a transient RT/depth descriptor so
+/// cross-frame persistent targets remain excluded across emulator runs.
+pub(crate) fn resource_signature(
+    format: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mips: u16,
+    flags: u32,
+    xbox_bytes: u64,
+    page_offset: usize,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x100_0000_01b3);
+    };
+    mix(&mut h, u64::from(format));
+    mix(&mut h, width);
+    mix(&mut h, u64::from(height));
+    mix(&mut h, u64::from(depth_or_array));
+    mix(&mut h, u64::from(mips));
+    mix(&mut h, u64::from(flags));
+    mix(&mut h, xbox_bytes);
+    mix(&mut h, page_offset as u64);
+    h
+}
+
+/// Per-frame pass-index lifetime tracker `[first_write_pass, last_read_pass]`
+/// proving whether two aliased resources share strictly disjoint pass lifetimes.
+#[derive(Default, Debug)]
+pub(crate) struct FramePassTracker {
+    lifetimes: HashMap<u64, (u32, u32)>,
+}
+
+impl FramePassTracker {
+    pub(crate) fn begin_frame(&mut self) {
+        self.lifetimes.clear();
+    }
+
+    pub(crate) fn record_write(&mut self, serial: u64, pass_idx: u32) {
+        self.lifetimes
+            .entry(serial)
+            .and_modify(|(first_w, last_r)| {
+                *first_w = (*first_w).min(pass_idx);
+                *last_r = (*last_r).max(pass_idx);
+            })
+            .or_insert((pass_idx, pass_idx));
+    }
+
+    pub(crate) fn record_read(&mut self, serial: u64, pass_idx: u32) {
+        self.lifetimes
+            .entry(serial)
+            .and_modify(|(_, last_r)| {
+                *last_r = (*last_r).max(pass_idx);
+            })
+            .or_insert((0, pass_idx));
+    }
+
+    pub(crate) fn interval(&self, serial: u64) -> Option<(u32, u32)> {
+        self.lifetimes.get(&serial).copied()
+    }
+
+    pub(crate) fn can_alias_non_overlapping(&self, a: u64, b: u64) -> bool {
+        let (Some(ia), Some(ib)) = (self.interval(a), self.interval(b)) else {
+            return true;
+        };
+        !passes_overlap(ia, ib)
+    }
+}
+
+pub(crate) const fn passes_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// Cross-frame persistence detector + `<cache_dir>/alias-exclusions.txt` cache.
+#[derive(Default, Debug)]
+pub(crate) struct PersistenceGuard {
+    excluded: HashSet<u64>,
+    serial_sigs: HashMap<u64, u64>,
+    last_write_frame: HashMap<u64, u64>,
+    cache_path: Option<PathBuf>,
+}
+
+impl PersistenceGuard {
+    pub(crate) fn with_cache_path(cache_path: Option<PathBuf>) -> Self {
+        let mut guard = Self {
+            excluded: HashSet::new(),
+            serial_sigs: HashMap::new(),
+            last_write_frame: HashMap::new(),
+            cache_path,
+        };
+        if let Some(path) = guard.cache_path.clone() {
+            guard.load_from_file(&path);
+        }
+        guard
+    }
+
+    fn load_from_file(&mut self, path: &Path) {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in contents.lines() {
+            let trimmed = line.trim().trim_start_matches("0x");
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(sig) = u64::from_str_radix(trimmed, 16) {
+                self.excluded.insert(sig);
+            }
+        }
+    }
+
+    fn persist_signature(&self, sig: u64) {
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{sig:#018x}");
+        }
+    }
+
+    pub(crate) fn register_serial(&mut self, serial: u64, sig: u64) {
+        self.serial_sigs.insert(serial, sig);
+    }
+
+    pub(crate) fn unregister_serial(&mut self, serial: u64) {
+        self.serial_sigs.remove(&serial);
+        self.last_write_frame.remove(&serial);
+    }
+
+    pub(crate) fn is_excluded(&self, sig: u64) -> bool {
+        self.excluded.contains(&sig)
+    }
+
+    pub(crate) fn note_write(&mut self, serial: u64, frame: u64) {
+        self.last_write_frame.insert(serial, frame);
+    }
+
+    /// Detects a read in `frame` (`frame > last_write_frame`) after another
+    /// alias touched its physical tiles, blacklisting its signature persistently.
+    pub(crate) fn note_cross_frame_read_before_write(&mut self, serial: u64, frame: u64) -> Option<u64> {
+        let prev = self.last_write_frame.get(&serial).copied().unwrap_or(frame);
+        if frame <= prev {
+            return None;
+        }
+        let sig = *self.serial_sigs.get(&serial)?;
+        if self.excluded.insert(sig) {
+            self.persist_signature(sig);
+            tracing::info!(serial, sig = format_args!("{sig:#018x}"), frame, prev_frame = prev, "alias_rt: blacklisted cross-frame persistent RT signature");
+        }
+        Some(sig)
+    }
+}
+
+static PERSISTENCE_GUARD: std::sync::LazyLock<Mutex<PersistenceGuard>> = std::sync::LazyLock::new(|| {
+    let path = crate::autotune::cache_dir().map(|d| d.join("alias-exclusions.txt"));
+    Mutex::new(PersistenceGuard::with_cache_path(path))
+});
+
+pub(crate) fn is_signature_excluded(sig: u64) -> bool {
+    persist_guard_on() && PERSISTENCE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).is_excluded(sig)
+}
+
+pub(crate) fn record_cross_frame_read_before_write(serial: u64, frame: u64) -> Option<u64> {
+    if !persist_guard_on() {
+        return None;
+    }
+    PERSISTENCE_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_cross_frame_read_before_write(serial, frame)
+}
+
+pub(crate) fn note_frame_write(serial: u64, frame: u64) {
+    if !persist_guard_on() {
+        return;
+    }
+    PERSISTENCE_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_write(serial, frame);
 }
 
 /// `DARNER_ALIAS_SINGLE_VIEW=1` (mode 2, off by default): a texture whose
@@ -728,6 +952,8 @@ pub(crate) struct AliasFootprint {
     pub(crate) ranges: Vec<(u32, u32)>,
     /// The bytes the host texture's tiles span (shared and its own).
     pub(crate) host_bytes: u64,
+    /// Stable descriptor signature for cross-frame persistence detection.
+    pub(crate) signature: u64,
 }
 
 impl AliasFootprint {
@@ -735,7 +961,7 @@ impl AliasFootprint {
         let mut sorted = pages.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        Self { section, ranges: coalesce_runs(&sorted), host_bytes: 0 }
+        Self { section, ranges: coalesce_runs(&sorted), host_bytes: 0, signature: 0 }
     }
 
     /// Every page of it, in order.
@@ -811,6 +1037,15 @@ impl OwnerTable {
             return !fp.ranges.is_empty();
         };
         fp.pages().any(|p| owners.get(p as usize).is_none_or(|&o| who(o) != serial))
+    }
+
+    /// Whether `serial` still owns at least one page of `fp` (partial page
+    /// retention when another texture only took a subset of `fp`).
+    pub(crate) fn has_own_page(&self, fp: &AliasFootprint, serial: u64) -> bool {
+        let Some(owners) = self.sections.get(&fp.section) else {
+            return false;
+        };
+        fp.pages().any(|p| owners.get(p as usize).is_some_and(|&o| who(o) == serial))
     }
 
     /// The last writer of `page` of `section` (0: never written).
@@ -894,6 +1129,9 @@ struct FirstWrite<T> {
     handle: T,
     /// Whether the list writes it (mode 2 also keeps first uses that read).
     wrote: bool,
+    /// Whether the list's first use of it was a write (false when read or
+    /// moved to a read state before its first write in the list).
+    first_was_write: bool,
     /// Its first use is a write that sets every texel ([`whole_init`]):
     /// its activation needs no discard.
     init: bool,
@@ -1303,11 +1541,13 @@ impl<T: Clone> ListAliasTracker<T> {
             self.note_vouch(serial, fp, is_write || matches!(via, Via::Bind | Via::Other));
         }
         // Mode 2: whether this list's last write on every page of it is
-        // its own (asked before this write is added).
+        // its own (asked before this write is added), and whether at least
+        // one page of it is still its own in this list.
         let own_pages = self.strict && is_write && {
             let (other, unwritten) = self.split_by_local_writes(serial, fp);
             other.is_none() && unwritten.is_empty() && !fp.ranges.is_empty()
         };
+        let has_local_own = self.strict && is_write && self.has_local_own_page(serial, fp);
         let (mut had_other, mut had_same) = (false, false);
         for &(start, count) in &fp.ranges {
             if count == 0 {
@@ -1349,16 +1589,20 @@ impl<T: Clone> ListAliasTracker<T> {
                     footprint: fp.clone(),
                     handle: handle.clone(),
                     wrote: is_write,
+                    first_was_write: is_write,
                     init,
                 });
             } else if is_write
                 && !had_other
                 && let Some(c) = self.prelude_candidates.iter_mut().rev().find(|c| c.serial == serial)
             {
+                if !c.wrote && init {
+                    c.init = true;
+                }
                 c.wrote = true;
             }
             let activate = is_write && had_other;
-            let kept = activate && own_pages && !init;
+            let kept = activate && (own_pages || (keep_partial() && has_local_own)) && !init;
             if kept {
                 EVENTS[EV_KEPT].fetch_add(1, Ordering::Relaxed);
             }
@@ -1379,6 +1623,7 @@ impl<T: Clone> ListAliasTracker<T> {
                 footprint: fp.clone(),
                 handle: handle.clone(),
                 wrote: true,
+                first_was_write: true,
                 init,
             });
         }
@@ -1419,10 +1664,36 @@ impl<T: Clone> ListAliasTracker<T> {
         self.resolve_prelude_init(owners).into_iter().map(|(h, _)| h).collect()
     }
 
+    /// Whether `serial` was the last local writer of at least one page of `fp`.
+    pub(crate) fn has_local_own_page(&self, serial: u64, fp: &AliasFootprint) -> bool {
+        for &(start, count) in &fp.ranges {
+            if count == 0 {
+                continue;
+            }
+            let end = start.saturating_add(count);
+            for s in &self.written {
+                if s.section < fp.section {
+                    continue;
+                }
+                if s.section > fp.section || s.start >= end {
+                    break;
+                }
+                if s.end > start && s.serial == serial {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// As [`ListAliasTracker::resolve_prelude`], each with whether the
     /// list's first use of it is a write that sets every texel (its
     /// activation needs no discard).
     pub(crate) fn resolve_prelude_init(&self, owners: &mut OwnerTable) -> Vec<(T, bool)> {
+        self.resolve_prelude_with_partial(owners, keep_partial())
+    }
+
+    pub(crate) fn resolve_prelude_with_partial(&self, owners: &mut OwnerTable, preserve_partial: bool) -> Vec<(T, bool)> {
         let mut need = Vec::new();
         for cand in &self.prelude_candidates {
             let needed = if self.strict {
@@ -1431,7 +1702,13 @@ impl<T: Clone> ListAliasTracker<T> {
                 owners.needs_barrier(&cand.footprint, cand.serial)
             };
             if needed {
-                need.push((cand.handle.clone(), cand.init));
+                let partial_kept = self.strict
+                    && preserve_partial
+                    && (!cand.first_was_write || owners.has_own_page(&cand.footprint, cand.serial));
+                if partial_kept && !cand.init {
+                    EVENTS[EV_KEPT].fetch_add(1, Ordering::Relaxed);
+                }
+                need.push((cand.handle.clone(), cand.init || partial_kept));
             }
         }
         for w in &self.writes {
@@ -1448,6 +1725,7 @@ impl<T: Clone> ListAliasTracker<T> {
             if via == Via::Layer {
                 EVENTS[EV_LAYER_REVIVALS].fetch_add(1, Ordering::Relaxed);
             }
+            note_frame_write(w.serial, crate::frame::current());
             owners.set_owner_via(&w.footprint, w.serial, via);
         }
         need
@@ -1597,6 +1875,9 @@ static DESCRIPTIONS: std::sync::LazyLock<Mutex<HashMap<u64, String>>> = std::syn
 pub(crate) fn made(serial: u64, fp: &AliasFootprint, describe: impl FnOnce() -> String) {
     ALIVE[0].fetch_add(1, Ordering::Relaxed);
     ALIVE[1].fetch_add(fp.host_bytes, Ordering::Relaxed);
+    if fp.signature != 0 && persist_guard_on() {
+        PERSISTENCE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).register_serial(serial, fp.signature);
+    }
     if described() {
         let text = format!(
             "{} (serial {serial}, section {:#x}, pages {:?}, host {} KiB)",
@@ -1613,6 +1894,9 @@ pub(crate) fn made(serial: u64, fp: &AliasFootprint, describe: impl FnOnce() -> 
 pub(crate) fn dropped(serial: u64, fp: &AliasFootprint) {
     ALIVE[0].fetch_sub(1, Ordering::Relaxed);
     ALIVE[1].fetch_sub(fp.host_bytes, Ordering::Relaxed);
+    if fp.signature != 0 && persist_guard_on() {
+        PERSISTENCE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).unregister_serial(serial);
+    }
     if described() {
         DESCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
     }
@@ -1683,6 +1967,9 @@ impl ConflictKind {
 pub(crate) fn read_conflict(c: ReadConflict) {
     let kind = conflict_kind(&c);
     EVENTS[kind.event()].fetch_add(1, Ordering::Relaxed);
+    if matches!(kind, ConflictKind::TitleBound | ConflictKind::TitleCopied | ConflictKind::LayerRead) {
+        let _ = record_cross_frame_read_before_write(c.serial, crate::frame::current());
+    }
     if matches!(kind, ConflictKind::TitleBound | ConflictKind::TitleCopied) && c.writer_via == Via::Bind {
         EVENTS[EV_CONFLICT_BOUND_WRITER].fetch_add(1, Ordering::Relaxed);
     }
@@ -1773,6 +2060,30 @@ pub(crate) fn discard_state(flags: u32) -> Option<u32> {
 /// the aliasing barrier only. A texture with unordered access only gets
 /// the barrier only too ([`discard_state`]).
 ///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationStep {
+    AliasingBarrier,
+    TransitionToDiscard(u32, u32),
+    DiscardResource,
+    TransitionFromDiscard(u32, u32),
+}
+
+pub(crate) fn build_activation_steps(flags: u32, state: u32, init: bool) -> Vec<ActivationStep> {
+    let mut steps = Vec::with_capacity(4);
+    steps.push(ActivationStep::AliasingBarrier);
+    let Some(discard) = discard_state(flags).filter(|_| !init) else {
+        return steps;
+    };
+    if discard != state {
+        steps.push(ActivationStep::TransitionToDiscard(state, discard));
+    }
+    steps.push(ActivationStep::DiscardResource);
+    if discard != state {
+        steps.push(ActivationStep::TransitionFromDiscard(discard, state));
+    }
+    steps
+}
+
 /// # Safety
 /// `list` is open and direct; `texture` is live and in `state` in it.
 pub(crate) unsafe fn record_activation(
@@ -2156,6 +2467,20 @@ pub(crate) fn try_create(
     if !on() || address == 0 || xbox_bytes < TILE_BYTES {
         return None;
     }
+    let sig = resource_signature(
+        desc.Format.0 as u32,
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.Flags.0 as u32,
+        xbox_bytes,
+        address & ((TILE_BYTES as usize) - 1),
+    );
+    if is_signature_excluded(sig) {
+        refuse(Refusal::CrossFramePersistent, xbox_bytes);
+        return None;
+    }
     if desc.SampleDesc.Count > 1 {
         refuse(Refusal::Shape, xbox_bytes);
         return None;
@@ -2463,6 +2788,7 @@ pub(crate) fn try_create(
     }
     let mut footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
     footprint.host_bytes = u64::from(total_tiles) * TILE_BYTES;
+    footprint.signature = sig;
     Some((texture, footprint, overflow_lease))
 }
 
@@ -4161,5 +4487,95 @@ float4 ps() : SV_Target { return colour; }
             depth_is_twin("the depth texture after the target in the same list");
             let _ = CloseHandle(event);
         }
+    }
+
+    #[test]
+    fn partial_page_retention_and_read_before_write_can_skip_full_discard() {
+        let mut owners = OwnerTable::default();
+        let a = AliasFootprint::new(3, &[4, 5, 6]);
+        let b = AliasFootprint::new(3, &[6, 7]);
+        // A writes pages [4, 5, 6]; B steals only page 6.
+        let mut l1 = ListAliasTracker::<u64>::new(true);
+        l1.record_use(10, &10, &a, RTV, Via::Bind);
+        assert_eq!(l1.resolve_prelude_with_partial(&mut owners, true), vec![(10, false)]);
+        let mut l2 = ListAliasTracker::<u64>::new(true);
+        l2.record_use(11, &11, &b, RTV, Via::Bind);
+        // B owned 0 of its pages before l2 -> full discard required (init == false).
+        assert_eq!(l2.resolve_prelude_with_partial(&mut owners, true), vec![(11, false)]);
+        // A still owns pages 4 and 5, and only lost page 6 to B:
+        assert!(owners.has_own_page(&a, 10));
+        assert!(!owners.has_own_page(&a, 99));
+        let mut l3 = ListAliasTracker::<u64>::new(true);
+        l3.record_use(10, &10, &a, RTV, Via::Bind);
+        // With partial retention enabled, A's prelude activation skips DiscardResource (true).
+        assert_eq!(l3.resolve_prelude_with_partial(&mut owners, true), vec![(10, true)]);
+    }
+
+    #[test]
+    fn pass_index_lifetime_tracker_allows_non_overlapping_reuse() {
+        let mut tracker = FramePassTracker::default();
+        tracker.record_write(1, 0);
+        tracker.record_read(1, 3);
+        tracker.record_write(2, 4);
+        tracker.record_read(2, 7);
+        tracker.record_write(3, 2);
+        tracker.record_read(3, 5);
+        assert!(tracker.can_alias_non_overlapping(1, 2));
+        assert!(!tracker.can_alias_non_overlapping(1, 3));
+        assert!(!tracker.can_alias_non_overlapping(2, 3));
+        assert!(!passes_overlap((0, 3), (4, 7)));
+        assert!(passes_overlap((0, 4), (4, 7)));
+        tracker.begin_frame();
+        assert_eq!(tracker.interval(1), None);
+    }
+
+    #[test]
+    fn cross_frame_persistence_detector_blacklists_and_roundtrips_cache() {
+        let dir = std::env::temp_dir().join(format!("darner-alias-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_file = dir.join("alias-exclusions.txt");
+        let sig = resource_signature(10, 1920, 1080, 1, 1, 1, 16 << 20, 0);
+        {
+            let mut guard = PersistenceGuard::with_cache_path(Some(cache_file.clone()));
+            guard.register_serial(42, sig);
+            guard.note_write(42, 100);
+            // Same-frame read is transient, not cross-frame persistent.
+            assert_eq!(guard.note_cross_frame_read_before_write(42, 100), None);
+            assert!(!guard.is_excluded(sig));
+            // Read in Frame 101 before any write/clear in Frame 101 blacklists persistently.
+            assert_eq!(guard.note_cross_frame_read_before_write(42, 101), Some(sig));
+            assert!(guard.is_excluded(sig));
+        }
+        // Reload from disk cache and verify persistence across restarts.
+        let reloaded = PersistenceGuard::with_cache_path(Some(cache_file.clone()));
+        assert!(reloaded.is_excluded(sig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_vs_color_separation_and_activation_barrier_order() {
+        // Depth-twin flag is encoded cleanly in Refusal::DepthTwin alongside CrossFramePersistent.
+        assert_eq!(REFUSAL_NAMES[Refusal::DepthTwin as usize], "depth-twin");
+        assert_eq!(REFUSAL_NAMES[Refusal::CrossFramePersistent as usize], "cross-frame-persistent");
+        // Verify exact barrier -> transition -> DiscardResource -> transition back ordering.
+        let rt_steps = build_activation_steps(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32, false);
+        assert_eq!(
+            rt_steps,
+            vec![
+                ActivationStep::AliasingBarrier,
+                ActivationStep::TransitionToDiscard(
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+                ),
+                ActivationStep::DiscardResource,
+                ActivationStep::TransitionFromDiscard(
+                    D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+                ),
+            ]
+        );
+        // Full-clear init skips DiscardResource completely.
+        let init_steps = build_activation_steps(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, true);
+        assert_eq!(init_steps, vec![ActivationStep::AliasingBarrier]);
     }
 }

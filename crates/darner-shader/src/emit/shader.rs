@@ -181,8 +181,11 @@ pub(crate) mod flags {
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
-    pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Native 16-bit floating-point/integer types (`enable16bitTypes` / SM 6.2+),
+    /// `ShaderFlags` bit 23 (`SFI0` `0x0080_0000`).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     /// DXR 1.1 inline ray tracing (`RayQuery`), `ShaderFlags` bit 25 (`SFI0` `0x10_0000`).
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
@@ -190,6 +193,13 @@ pub(crate) mod flags {
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
+
+/// Register slot (`u0`) and register space (`2147420894`) for NVIDIA NVAPI
+/// fake-UAV shader extensions (Shader Execution Reordering / `NvReorderThread`).
+pub const NVAPI_EXT_UAV_SLOT: u32 = 0;
+pub const NVAPI_EXT_UAV_SPACE: u32 = 2_147_420_894;
+/// NVAPI `NV_EXTN_OP_HIT_OBJECT_REORDER_THREAD` opcode marker.
+pub(crate) const NVAPI_OP_REORDER_THREAD: u32 = 34;
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
 /// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
@@ -240,6 +250,7 @@ pub(crate) struct Types {
     pub i1: Ty,
     pub i32: Ty,
     pub f32: Ty,
+    pub f16: Option<Ty>,
     pub handle: Ty,
     pub props: Ty,
     pub bind: Ty,
@@ -362,6 +373,8 @@ pub(crate) struct Shader {
     pub root_uavs: Vec<(u8, V)>,
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
+    /// Lazy NVAPI SER fake UAV handle (`u0`, `space 2147420894`), when `DARNER_HW_RT_SER=1`.
+    pub nvapi_uav: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -405,6 +418,7 @@ impl Shader {
                 i1,
                 i32,
                 f32,
+                f16: None,
                 handle,
                 props,
                 bind,
@@ -424,6 +438,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
+            nvapi_uav: None,
             flags: 0,
             nonuniform_handles: 0,
             has_heap_uav: false,
@@ -640,6 +655,65 @@ impl Shader {
             rq_op::COMMIT_NON_OPAQUE_TRIANGLE,
             &[rq],
         );
+    }
+
+    /// Lazily interns `half` (`f16`) type in the bitcode module and sets
+    /// `ShaderFlags::NATIVE_LOW_PRECISION` so modules without native FP16 keep
+    /// identical bitcode bytes.
+    pub fn half_ty(&mut self) -> Ty {
+        self.flags |= flags::NATIVE_LOW_PRECISION;
+        if let Some(t) = self.t.f16 {
+            t
+        } else {
+            let t = self.m.half();
+            self.t.f16 = Some(t);
+            t
+        }
+    }
+
+    /// Declares/retrieves the fake UAV handle `register(u0, space2147420894)`
+    /// used by NVAPI Shader Execution Reordering (`DARNER_HW_RT_SER=1`).
+    pub fn nvapi_ser_uav_handle(&mut self) -> V {
+        if let Some(h) = self.nvapi_uav {
+            return h;
+        }
+        let uav_id = self.root_uavs.len() as u32;
+        let reg = self.m.i32(NVAPI_EXT_UAV_SLOT);
+        let space = self.m.i32(NVAPI_EXT_UAV_SPACE);
+        let bind = [self.m.i32(uav_id), reg, space, self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, reg, f],
+        );
+        // DXIL ResourceKind::RawBuffer (11) | UAV (0x1000).
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.nvapi_uav = Some(h);
+        h
+    }
+
+    /// Emits an NVAPI `NvReorderThread` coherence hint onto the fake UAV slot
+    /// (`u0, space2147420894`) using standard `dx.op.atomicBinOp.i32` (`InterlockedOr`).
+    pub fn nvapi_reorder_hint(&mut self, block: usize, coherence_hint: V) -> V {
+        let uav = self.nvapi_ser_uav_handle();
+        let i32t = self.t.i32;
+        let op_or = self.m.i32(2);
+        let byte_off = self.m.i32(NVAPI_OP_REORDER_THREAD * 4);
+        let undef = self.m.undef(i32t);
+        self.op(
+            block,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[uav, op_or, byte_off, undef, undef, coherence_hint],
+        )
     }
 
     /// Scalar `i32` state getter (`dx.op.rayQuery_StateScalar.i32`).
@@ -887,6 +961,7 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
+            || self.nvapi_uav.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1005,7 +1080,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || self.nvapi_uav.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1036,6 +1111,29 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
+                if self.nvapi_uav.is_some() {
+                    let n = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, n)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, NVAPI_EXT_UAV_SPACE)),
+                        Some(i32c(&mut self, NVAPI_EXT_UAV_SLOT)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 7,
+                        space: NVAPI_EXT_UAV_SPACE,
+                        register: NVAPI_EXT_UAV_SLOT,
                         dxil_kind: 11,
                     });
                 }
@@ -1255,6 +1353,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x80_0000;
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;

@@ -1,5 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod bench;
+mod pgo;
 mod policy;
 
 use std::path::{Path, PathBuf};
@@ -26,6 +28,10 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Summarize PresentMon CSVs, Darner logs, and capture quality (SSIM/FLIP).
+    Bench(bench::BenchArgs),
+    /// Drive two-pass LLVM PGO (and optional LLVM-BOLT) builds via scripts/pgo.ps1.
+    Pgo(pgo::PgoArgs),
 }
 
 fn main() -> Result<()> {
@@ -45,6 +51,8 @@ fn main() -> Result<()> {
             println!("hooks installed: commits now run `cargo xtask policy --staged`");
             Ok(())
         }
+        Cmd::Bench(args) => bench::run(&root, args),
+        Cmd::Pgo(args) => pgo::run(&root, args),
     }
 }
 

@@ -62,6 +62,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Sets the shared list directory and the root for adapter libraries.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    crate::autotune::use_cache_dir(dir.clone());
     let _ = DIR.set(dir);
 }
 

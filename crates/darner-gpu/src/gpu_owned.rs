@@ -36,6 +36,8 @@
 //! Everything here is behind the switch: off, `on()` is one cached `String`
 //! test, `has_any()` is one relaxed load and no handler is installed.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
@@ -55,6 +57,9 @@ use crate::shadow::Shadow;
 /// Title memory is handed to the card in blocks of this size, one page of
 /// every view. The guards work in the same blocks.
 pub(crate) const BLOCK: usize = 64 << 10;
+
+/// Maximum number of 64 KiB blocks copied in a single `COPY` queue batch.
+const BATCH_BLOCKS: usize = 16;
 
 /// The most views of a page a block may have to be owned lazily: more than
 /// this and the protection changes and the readback would be paid for more
@@ -263,6 +268,8 @@ struct Entry {
     /// The 64 KiB block the bytes go back to, the address the submission
     /// named.
     canonical: usize,
+    /// Every view block key under which this entry is indexed in [`ENTRIES`].
+    view_blocks: Vec<usize>,
     /// Where the block starts in the copy's card-side buffer.
     card_off: usize,
     /// Every view of the block's page and the protection it had (filled under
@@ -281,17 +288,24 @@ struct Entry {
 }
 
 /// Every block owned right now, under every view's block number, each row
-/// pointing at the same [`Entry`]. A `Vec` and not a `HashMap`: the table is
-/// empty or holds a few dozen blocks, and it is walked in the fault handler.
-static ENTRIES: Mutex<Vec<(usize, Arc<Entry>)>> = Mutex::new(Vec::new());
+/// pointing at the same [`Entry`]. Indexed in a `BTreeMap` for O(log N)
+/// fault lookup and ordered range sweeps.
+static ENTRIES: Mutex<BTreeMap<usize, Arc<Entry>>> = Mutex::new(BTreeMap::new());
 
-fn entries() -> MutexGuard<'static, Vec<(usize, Arc<Entry>)>> {
+fn entries() -> MutexGuard<'static, BTreeMap<usize, Arc<Entry>>> {
     ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn entry_of(block: usize) -> Option<Arc<Entry>> {
-    let map = entries();
-    map.iter().find(|(b, _)| *b == block).map(|(_, e)| e.clone())
+    entries().get(&block).cloned()
+}
+
+fn remove_entry_keys(map: &mut BTreeMap<usize, Arc<Entry>>, entry: &Arc<Entry>) {
+    for &vb in &entry.view_blocks {
+        if map.get(&vb).is_some_and(|existing| Arc::ptr_eq(existing, entry)) {
+            map.remove(&vb);
+        }
+    }
 }
 
 /// Whether any block of `[first, last)` is owned by the card.
@@ -315,7 +329,7 @@ pub(crate) fn all_owned_by(shadow_id: u64, from: usize, to: usize) -> bool {
         return false;
     }
     let map = entries();
-    (first..last).all(|b| map.iter().any(|(k, e)| *k == b && e.shadow_id == shadow_id))
+    (first..last).all(|b| map.get(&b).is_some_and(|e| e.shadow_id == shadow_id))
 }
 
 /// The parts of `[from, to)` that are NOT owned by `shadow_id`'s copy, or
@@ -324,15 +338,19 @@ pub(crate) fn free_gaps(shadow_id: u64, from: usize, to: usize) -> Option<Vec<(u
     if from >= to || !has_any() {
         return None;
     }
+    let (first, last) = (from / BLOCK, to.div_ceil(BLOCK));
+    if !OWNED_BITS.any(first, last) {
+        return None;
+    }
     let map = entries();
     let mut gaps = Vec::new();
     let mut at = from;
     let mut any = false;
-    for block in from / BLOCK..to.div_ceil(BLOCK) {
+    for block in first..last {
         if !OWNED_BITS.contains(block) {
             continue;
         }
-        if !map.iter().any(|(k, e)| *k == block && e.shadow_id == shadow_id) {
+        if map.get(&block).is_none_or(|e| e.shadow_id != shadow_id) {
             continue;
         }
         any = true;
@@ -352,8 +370,8 @@ pub(crate) fn free_gaps(shadow_id: u64, from: usize, to: usize) -> Option<Vec<(u
     Some(gaps)
 }
 
-/// A dedicated `COPY` queue and its 64 KiB `READBACK` staging buffer, made
-/// once by [`init`] when the switch is on.
+/// A dedicated `COPY` queue and its `BATCH_BLOCKS * BLOCK` `READBACK` staging
+/// buffer, made once by [`init`] when the switch is on.
 struct ReadbackEngine {
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -380,7 +398,7 @@ impl ReadbackEngine {
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: BLOCK as u64,
+                    Width: (BLOCK * BATCH_BLOCKS) as u64,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -415,16 +433,29 @@ impl ReadbackEngine {
         }
     }
 
-    /// Copies `BLOCK` bytes of `source` from `offset` into the staging buffer
-    /// and waits for the `COPY` queue.
-    fn copy(&mut self, source: &ID3D12Resource, offset: u64) -> bool {
+    /// Copies up to `BATCH_BLOCKS` `BLOCK`-byte slices into contiguous slots of
+    /// the staging buffer in a single `COPY` submission and waits once.
+    fn copy_batch(&mut self, items: &[(&ID3D12Resource, u64)]) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        debug_assert!(items.len() <= BATCH_BLOCKS);
         let made = (|| -> windows::core::Result<()> {
             // SAFETY: the list is ours, closed and not in the air; the queue
-            // has run everything recorded before it.
+            // has run everything recorded before it, and `items.len() <= BATCH_BLOCKS`
+            // fits within the persistent staging buffer.
             unsafe {
                 self.allocator.Reset()?;
                 self.list.Reset(&self.allocator, None)?;
-                self.list.CopyBufferRegion(&self.staging, 0, source, offset, BLOCK as u64);
+                for (slot, &(source, offset)) in items.iter().take(BATCH_BLOCKS).enumerate() {
+                    self.list.CopyBufferRegion(
+                        &self.staging,
+                        (slot * BLOCK) as u64,
+                        source,
+                        offset,
+                        BLOCK as u64,
+                    );
+                }
                 self.list.Close()?;
                 let lists = [Some(self.list.cast::<ID3D12CommandList>()?)];
                 self.queue.ExecuteCommandLists(&lists);
@@ -438,6 +469,11 @@ impl ReadbackEngine {
             Ok(())
         })();
         made.is_ok()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn copy(&mut self, source: &ID3D12Resource, offset: u64) -> bool {
+        self.copy_batch(&[(source, offset)])
     }
 }
 
@@ -500,24 +536,48 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
 }
 
-/// Waits for the direct queue to reach `value`, with an event of its own: the
-/// faulting thread may be any of the title's.
+struct CachedEvent(HANDLE);
+
+impl Drop for CachedEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `CreateEventW` and belongs exclusively to this wrapper.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_EVENT: RefCell<Option<CachedEvent>> = const { RefCell::new(None) };
+}
+
+/// Waits for the direct queue to reach `value`, reusing a thread-local event:
+/// the faulting thread may be any of the title's.
 fn wait_host(value: u64) {
     let Some(fence) = HOST_FENCE.get() else {
         return;
     };
-    // SAFETY: our fence and a fresh event, given back after the wait.
+    // SAFETY: our fence and a thread-local auto-reset event handle owned by this thread.
     unsafe {
         if fence.GetCompletedValue() >= value {
             return;
         }
-        let Ok(event) = CreateEventW(None, false, false, None) else {
-            return;
-        };
-        if fence.SetEventOnCompletion(value, event).is_ok() {
-            let _ = WaitForSingleObject(event, INFINITE);
-        }
-        let _ = CloseHandle(event);
+        WAIT_EVENT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let event = match slot.as_ref() {
+                Some(cached) => cached.0,
+                None => {
+                    let Ok(made) = CreateEventW(None, false, false, None) else {
+                        return;
+                    };
+                    *slot = Some(CachedEvent(made));
+                    made
+                }
+            };
+            if fence.SetEventOnCompletion(value, event).is_ok() {
+                let _ = WaitForSingleObject(event, INFINITE);
+            }
+        });
     }
 }
 
@@ -531,113 +591,165 @@ fn unreserve(aliases: &[(usize, u32)]) {
     }
 }
 
-/// Copies the block from the card into title memory and the copy's CPU side,
-/// through the staging buffer, and gives the page its protection back before
-/// the bytes go in (a write to a page still `PAGE_NOACCESS` would fault
-/// again, in this very handler). Whether it was copied.
-fn read_back(entry: &Entry, at: usize, was_write: bool, aliases: &[(usize, u32)]) -> bool {
+/// Copies a batch of blocks from the card in a single `COPY` queue submission,
+/// gives each page its protection back before writing into title memory, and
+/// updates every copy's CPU side.
+fn read_back_batch(items: &[(&Arc<Entry>, &[(usize, u32)])], was_write: bool) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    debug_assert!(items.len() <= BATCH_BLOCKS);
     let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let copied = 'read: {
         let Some(engine) = engine.as_mut() else {
             break 'read false;
         };
-        if !engine.copy(&entry.shadow.buffer, entry.card_off as u64) {
+        let mut copy_reqs: Vec<(&ID3D12Resource, u64)> = Vec::with_capacity(items.len());
+        for (entry, _) in items {
+            copy_reqs.push((&entry.shadow.buffer, entry.card_off as u64));
+        }
+        if !engine.copy_batch(&copy_reqs) {
             break 'read false;
         }
-        // SAFETY: the staging buffer is `BLOCK` bytes, mapped for the
-        // engine's life, and the `COPY` queue has finished.
-        let bytes = unsafe { std::slice::from_raw_parts(engine.bytes.cast_const(), BLOCK) };
-        unreserve(aliases);
-        // `DARNER_LAZY_BACK`: merged as a landing merges, only the bytes
-        // the card changed against those sent up, into title memory and the
-        // copy's CPU side; a title write made after the copy was sent up and
-        // before the block was armed stays.
-        let merged = lazy_back::on() && entry.shadow.merge_from_gpu_owned(at, bytes);
-        if !merged {
-            // SAFETY: `at` is the first byte of a 64 KiB block of committed
-            // title memory, its protection just given back.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
+        for (slot, (entry, aliases)) in items.iter().enumerate() {
+            let at = entry.canonical * BLOCK;
+            // SAFETY: the staging buffer has `BATCH_BLOCKS * BLOCK` bytes mapped
+            // for the engine's life, `slot < items.len() <= BATCH_BLOCKS`, and
+            // `copy_batch` waited for completion on the `COPY` queue.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(engine.bytes.cast_const().add(slot * BLOCK), BLOCK)
+            };
+            unreserve(aliases);
+            let merged = lazy_back::on() && entry.shadow.merge_from_gpu_owned(at, bytes);
+            if !merged {
+                // SAFETY: `at` is the first byte of a 64 KiB block of committed
+                // title memory, its protection just given back.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
+            }
+            if was_write {
+                crate::watch::wrote(at, BLOCK);
+            }
+            if merged {
+                entry.shadow.stamp_from_gpu_owned(at, BLOCK);
+            } else {
+                entry.shadow.sync_from_gpu_owned(at, bytes);
+            }
+            lazy_back::brought();
         }
-        // The write-watch learns of the bytes after they are in, so the
-        // copy's notes can be made newer than it.
-        if was_write {
-            crate::watch::wrote(at, BLOCK);
-        }
-        if merged {
-            entry.shadow.stamp_from_gpu_owned(at, BLOCK);
-        } else {
-            entry.shadow.sync_from_gpu_owned(at, bytes);
-        }
-        lazy_back::brought();
         true
     };
     if !copied {
-        unreserve(aliases);
+        for (_, aliases) in items {
+            unreserve(aliases);
+        }
     }
     copied
 }
 
-/// Brings `block` back from the card, gives the page its protection, and
-/// makes the bytes the title's. Called by the fault handler and by every path
-/// that must see the bytes without one.
+/// Brings a single `block` back from the card, gives the page its protection,
+/// and makes the bytes the title's. Called by the fault handler and swap paths.
 fn materialize_block(block: usize, demote: bool, was_write: bool) -> bool {
     let Some(entry) = entry_of(block) else {
         // Another thread resolved it between the bit and here.
         return true;
     };
-    // One thread per block: the others wait here, find the entry gone and go
-    // on.
-    let _held = entry.block_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if entry.gone.load(Ordering::Acquire) {
+    materialize_batch(vec![entry], demote, was_write)
+}
+
+/// Brings a batch of entries back from the card in canonical-lock order,
+/// chunked by [`BATCH_BLOCKS`] with a single host-fence wait and a single
+/// `COPY` queue submission per chunk.
+fn materialize_batch(mut entries_to_bring: Vec<Arc<Entry>>, demote: bool, was_write: bool) -> bool {
+    if entries_to_bring.is_empty() {
         return true;
     }
-    let began = std::time::Instant::now();
-    let at = entry.canonical * BLOCK;
-    let aliases = entry.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let fence = entry.fence.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // The card's bytes, once it has them.
-    let mut copied = false;
-    if let Some(signal) = wait_submitted(&fence) {
-        let value = signal.max(LATEST_SUBMITTED_FENCE.load(Ordering::Acquire));
-        if value > 0 {
-            wait_host(value);
+    entries_to_bring.sort_unstable_by_key(|e| e.canonical);
+    entries_to_bring.dedup_by_key(|e| e.canonical);
+
+    for chunk in entries_to_bring.chunks(BATCH_BLOCKS) {
+        let began = std::time::Instant::now();
+        // Acquire block locks in ascending canonical order to prevent deadlocks.
+        let mut guards: Vec<(Arc<Entry>, MutexGuard<'_, ()>)> = Vec::with_capacity(chunk.len());
+        for entry in chunk {
+            let guard = entry.block_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !entry.gone.load(Ordering::Acquire) {
+                guards.push((entry.clone(), guard));
+            }
         }
-        copied = read_back(&entry, at, was_write, &aliases);
-    } else {
-        STATS[5].fetch_add(1, Ordering::Relaxed);
-        unreserve(&aliases);
-    }
-    // (`read_back` put the bytes in; a page it could not copy keeps what it
-    // had, and is said once below.)
-    if !copied && !engine_ready() {
-        static SAID: Once = Once::new();
-        SAID.call_once(|| tracing::warn!("GPU_OWNED: a block came back without a COPY queue; its bytes stay as they were"));
-    }
-    if demote && lazy_back::on() {
-        // Eager for a while after any touch, then lazy again.
-        let views: Vec<usize> = aliases.iter().map(|&(view, _)| view / BLOCK).collect();
-        lazy_back::touched(entry.canonical, &views);
-        STATS[3].fetch_add(1, Ordering::Relaxed);
-    } else if demote && !was_write {
-        for &(view, _) in &aliases {
-            DEMOTED_BITS.set(view / BLOCK);
+        if guards.is_empty() {
+            continue;
         }
-        STATS[3].fetch_add(1, Ordering::Relaxed);
+
+        struct PendingItem<'a> {
+            entry: &'a Arc<Entry>,
+            aliases: Vec<(usize, u32)>,
+            signal: Option<u64>,
+        }
+
+        let mut prepared: Vec<PendingItem<'_>> = Vec::with_capacity(guards.len());
+        let mut max_signal = 0u64;
+        for (entry, _) in &guards {
+            let aliases = entry.aliases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let fence = entry.fence.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let signal = wait_submitted(&fence);
+            if let Some(s) = signal {
+                max_signal = max_signal.max(s);
+            } else {
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+                unreserve(&aliases);
+            }
+            prepared.push(PendingItem { entry, aliases, signal });
+        }
+
+        let need_copy: Vec<(&Arc<Entry>, &[(usize, u32)])> = prepared
+            .iter()
+            .filter(|item| item.signal.is_some())
+            .map(|item| (item.entry, item.aliases.as_slice()))
+            .collect();
+
+        if !need_copy.is_empty() {
+            let value = max_signal.max(LATEST_SUBMITTED_FENCE.load(Ordering::Acquire));
+            if value > 0 {
+                wait_host(value);
+            }
+            let copied = read_back_batch(&need_copy, was_write);
+            if !copied && !engine_ready() {
+                static SAID: Once = Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!("GPU_OWNED: a block came back without a COPY queue; its bytes stay as they were")
+                });
+            }
+        }
+
+        for item in &prepared {
+            if demote && lazy_back::on() {
+                let views: Vec<usize> = item.aliases.iter().map(|&(view, _)| view / BLOCK).collect();
+                lazy_back::touched(item.entry.canonical, &views);
+                STATS[3].fetch_add(1, Ordering::Relaxed);
+            } else if demote && !was_write {
+                for &(view, _) in &item.aliases {
+                    DEMOTED_BITS.set(view / BLOCK);
+                }
+                STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        {
+            let mut map = entries();
+            for item in &prepared {
+                remove_entry_keys(&mut map, item.entry);
+            }
+        }
+        for item in &prepared {
+            for &(view, _) in &item.aliases {
+                OWNED_BITS.clear(view / BLOCK);
+            }
+            if !item.entry.gone.swap(true, Ordering::AcqRel) {
+                ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        STATS[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    // The entry leaves only now, after the bytes are in and the page is
-    // writable: a thread that faulted meanwhile waited on `block_lock` and
-    // finds it gone.
-    {
-        let mut map = entries();
-        map.retain(|(_, e)| !Arc::ptr_eq(e, &entry));
-    }
-    for &(view, _) in &aliases {
-        OWNED_BITS.clear(view / BLOCK);
-    }
-    if !entry.gone.swap(true, Ordering::AcqRel) {
-        ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
-    }
-    STATS[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
 }
 
@@ -653,12 +765,16 @@ pub(crate) fn ensure_cpu_accessible(at: usize, len: usize) {
     if len == 0 || !has_any() {
         return;
     }
+    let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    for block in at / BLOCK..last {
-        if OWNED_BITS.contains(block) {
-            materialize_block(block, true, false);
-        }
+    if !OWNED_BITS.any(first, last) {
+        return;
     }
+    let batch: Vec<Arc<Entry>> = {
+        let map = entries();
+        map.range(first..last).map(|(_, e)| e.clone()).collect()
+    };
+    materialize_batch(batch, true, false);
 }
 
 /// Brings back the blocks of `[from, to)` that another copy than `shadow_id`'s
@@ -667,16 +783,19 @@ pub(crate) fn ensure_for_shadow(shadow_id: u64, from: usize, to: usize) {
     if from >= to || !has_any() {
         return;
     }
+    let first = from / BLOCK;
     let last = to.div_ceil(BLOCK);
-    for block in from / BLOCK..last {
-        if !OWNED_BITS.contains(block) {
-            continue;
-        }
-        let owner = entry_of(block).map(|e| e.shadow_id);
-        if owner != Some(shadow_id) {
-            materialize_block(block, true, false);
-        }
+    if !OWNED_BITS.any(first, last) {
+        return;
     }
+    let batch: Vec<Arc<Entry>> = {
+        let map = entries();
+        map.range(first..last)
+            .filter(|(_, e)| e.shadow_id != shadow_id)
+            .map(|(_, e)| e.clone())
+            .collect()
+    };
+    materialize_batch(batch, true, false);
 }
 
 /// The memory is gone (`title_memory_freed`, `title_memory_unmapping`): the
@@ -687,18 +806,18 @@ pub(crate) fn drop_range(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if !OWNED_BITS.any(first, last) {
+        return;
+    }
     let mut gone: Vec<Arc<Entry>> = Vec::new();
     {
         let mut map = entries();
-        let mut i = 0;
-        while i < map.len() {
-            if !(first..last).contains(&map[i].0) {
-                i += 1;
-                continue;
+        let keys: Vec<usize> = map.range(first..last).map(|(&k, _)| k).collect();
+        for k in keys {
+            if let Some(entry) = map.remove(&k) {
+                remove_entry_keys(&mut map, &entry);
+                gone.push(entry);
             }
-            let entry = map.remove(i).1;
-            map.retain(|(_, e)| !Arc::ptr_eq(e, &entry));
-            gone.push(entry);
         }
     }
     for entry in gone {
@@ -725,16 +844,14 @@ pub(crate) fn sweep_idle(idle_frames: u64) {
     }
     let now = crate::frame::current();
     let still_on = on();
-    let blocks: Vec<usize> = {
+    let batch: Vec<Arc<Entry>> = {
         let map = entries();
-        map.iter()
-            .filter(|(_, e)| !still_on || now.saturating_sub(e.last_frame.load(Ordering::Acquire)) >= idle_frames)
-            .map(|(b, _)| *b)
+        map.values()
+            .filter(|e| !still_on || now.saturating_sub(e.last_frame.load(Ordering::Acquire)) >= idle_frames)
+            .cloned()
             .collect()
     };
-    for block in blocks {
-        materialize_block(block, false, false);
-    }
+    materialize_batch(batch, false, false);
 }
 
 /// Leaves the blocks of `items` (`(copy, first byte)`, 64 KiB aligned) to the
@@ -810,6 +927,9 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
     let Some(card_off) = shadow.offset_in(address as u64) else {
         return false;
     };
+    let mut view_blocks: Vec<usize> = views.iter().map(|&v| v / BLOCK).collect();
+    view_blocks.sort_unstable();
+    view_blocks.dedup();
     // The guards hold the block read-only, or clean; the trap is ours from
     // here on.
     crate::watch::release_for_gpu_owned(block);
@@ -819,6 +939,7 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
         shadow: shadow.clone(),
         shadow_id: shadow.id(),
         canonical: block,
+        view_blocks: view_blocks.clone(),
         card_off: card_off as usize,
         aliases: Mutex::new(Vec::new()),
         fence: Mutex::new(slot.clone()),
@@ -828,20 +949,20 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
     });
     {
         let mut map = entries();
-        if map.iter().any(|(b, _)| *b == block) {
+        if view_blocks.iter().any(|vb| map.contains_key(vb)) {
             // Another thread armed it while we looked at the views.
             drop(map);
             drop(held);
             return false;
         }
-        for &view in &views {
-            map.push((view / BLOCK, entry.clone()));
+        for &vb in &view_blocks {
+            map.insert(vb, entry.clone());
         }
     }
     // The bits first: a fault that comes before the protection is set finds
     // the entry and waits on `lock` (held here).
-    for &view in &views {
-        OWNED_BITS.set(view / BLOCK);
+    for &vb in &view_blocks {
+        OWNED_BITS.set(vb);
     }
     ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
     let mut done: Vec<(usize, u32)> = Vec::with_capacity(views.len());
@@ -862,9 +983,9 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
             unsafe { VirtualProtect(view as *const _, BLOCK, old, &mut was) };
         }
         let mut map = entries();
-        map.retain(|(_, e)| !Arc::ptr_eq(e, &entry));
-        for &view in &views {
-            OWNED_BITS.clear(view / BLOCK);
+        remove_entry_keys(&mut map, &entry);
+        for &vb in &view_blocks {
+            OWNED_BITS.clear(vb);
         }
         ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
         return false;

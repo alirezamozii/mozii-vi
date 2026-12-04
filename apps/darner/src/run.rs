@@ -526,12 +526,19 @@ pub fn run(
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
-        // Series S: its UI pool grown as well (`native_1440p::prepare`).
         let series_s = matches!(console, Console::SeriesS);
-        if upscaler.is_some() && render_1080p {
+        let native_1080p_dlaa = native_1080p_dlaa_scene_requested(
+            !series_s,
+            render_1080p,
+            std::env::var("DARNER_NATIVE_1080P_DLAA").as_deref() == Ok("1"),
+            upscaler,
+        );
+        if upscaler.is_some() && render_1080p && !native_1080p_dlaa {
             println!("display        DARNER_RENDER_1080P is left out: DARNER_DLSS_MODE sets the scene's size");
+        } else if native_1080p_dlaa {
+            println!("display        DARNER_NATIVE_1080P_DLAA=1: keeping safe 2560x1440 UI pool with 1920x1080 scene for Series X DLAA");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && (upscaler.is_none() || native_1080p_dlaa), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
@@ -2341,6 +2348,35 @@ fn apply_title_patches(
         );
     }
     Ok(())
+}
+
+/// `DARNER_NATIVE_1080P_DLAA=1` on Series X with `DARNER_RENDER_1080P=1` and
+/// `Mode::Dlaa`: preserves the safe 2560x1440 UI pool (avoiding the `0x247AF2D`
+/// UI pool assert) while keeping the scene render target at 1920x1080 so 8 GB
+/// GPUs run Series X asset quality with DLAA inside VRAM budget.
+fn native_1080p_dlaa_scene_requested(
+    series_x: bool,
+    render_1080p: bool,
+    env_flag: bool,
+    upscaler: Option<darner_hle::streamline::Mode>,
+) -> bool {
+    series_x && render_1080p && env_flag && upscaler == Some(darner_hle::streamline::Mode::Dlaa)
+}
+
+#[cfg(test)]
+mod native_1080p_dlaa_tests {
+    use super::native_1080p_dlaa_scene_requested;
+    use darner_hle::streamline::Mode;
+
+    #[test]
+    fn native_1080p_dlaa_only_activates_for_series_x_1080p_dlaa() {
+        assert!(native_1080p_dlaa_scene_requested(true, true, true, Some(Mode::Dlaa)));
+        assert!(!native_1080p_dlaa_scene_requested(false, true, true, Some(Mode::Dlaa)));
+        assert!(!native_1080p_dlaa_scene_requested(true, false, true, Some(Mode::Dlaa)));
+        assert!(!native_1080p_dlaa_scene_requested(true, true, false, Some(Mode::Dlaa)));
+        assert!(!native_1080p_dlaa_scene_requested(true, true, true, Some(Mode::Quality)));
+        assert!(!native_1080p_dlaa_scene_requested(true, true, true, None));
+    }
 }
 
 /// Bytes from hex digits.

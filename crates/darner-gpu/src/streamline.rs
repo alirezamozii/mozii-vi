@@ -143,6 +143,10 @@ pub struct Asked {
     /// `DARNER_MENU_CONSOLE=series-s`). Without DLSS the title's own
     /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
     /// generation, which needs that upscaling, runs on Series X with DLSS only.
+    /// `DARNER_DLSS_RR=1`: NVIDIA DLSS 3.5/4.x Ray Reconstruction (`sl.dlss_d.dll`).
+    /// Loaded opportunistically only when `sl.dlss_d.dll` exists beside `sl.interposer.dll`
+    /// so missing optional plugins never break `FEATURE_DLSS`.
+    pub dlss_rr: bool,
     pub series_s: bool,
 }
 
@@ -183,12 +187,13 @@ impl Asked {
             present_hook: on("DARNER_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
+            dlss_rr: on("DARNER_DLSS_RR"),
             series_s: var("DARNER_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
         })
     }
 
     pub fn any(&self) -> bool {
-        self.dlss || self.framegen || self.reflex.enabled()
+        self.dlss || self.dlss_rr || self.framegen || self.reflex.enabled()
     }
 
     /// The mode set to the one this console's title takes ([`Mode::on_console`]:
@@ -221,6 +226,8 @@ pub struct Available {
     /// AMD's DLLs for FSR 3 frame generation are in (it runs if DLSS Frame
     /// Generation does not).
     pub fsr_framegen: bool,
+    /// NVIDIA DLSS Ray Reconstruction (`sl.dlss_d.dll`) is loaded and supported.
+    pub dlss_rr: bool,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -312,6 +319,7 @@ static SL: OnceLock<Sl> = OnceLock::new();
 struct Plan {
     asked: Asked,
     dlss: bool,
+    dlss_rr: bool,
     framegen: bool,
     reflex: bool,
 }
@@ -323,6 +331,8 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 struct Functions {
     dlss_optimal: Option<abi::SlDlssGetOptimalSettings>,
     dlss_set_options: Option<abi::SlDlssSetOptions>,
+    dlssd_optimal: Option<abi::SlDlssdGetOptimalSettings>,
+    dlssd_set_options: Option<abi::SlDlssdSetOptions>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
@@ -333,6 +343,7 @@ struct Functions {
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
+static DLSS_RR_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// Asked Reflex mode (`u32::MAX`: use `PLAN.asked.reflex`, else `abi::REFLEX_*`).
@@ -780,9 +791,19 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         );
     }
     let reflex_asked = asked.reflex.enabled() || framegen_asked;
+    let dlss_rr_asked = dlss_rr_plugin_available(asked.dlss_rr, &asked.dir);
+    if asked.dlss_rr && !dlss_rr_asked {
+        tracing::info!(
+            dir = %asked.dir.display(),
+            "DARNER_DLSS_RR=1 asked, but sl.dlss_d.dll is not in DARNER_STREAMLINE_DIR; keeping standard DLSS Super Resolution"
+        );
+    }
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
+    }
+    if dlss_rr_asked {
+        features.push(abi::FEATURE_DLSS_RR);
     }
     if framegen_asked {
         features.push(abi::FEATURE_DLSS_G);
@@ -877,11 +898,14 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.reflex.enabled() && !reflex {
         reflex = report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl).is_ok();
     }
+    let dlss_rr = dlss_rr_asked
+        && report("DLSS Ray Reconstruction", abi::FEATURE_DLSS_RR, supported(abi::FEATURE_DLSS_RR), sl).is_ok();
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
         dlss,
+        dlss_rr,
         framegen,
         reflex = asked.reflex.name(),
         reflex_available = reflex,
@@ -890,8 +914,8 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
         preset = plan::preset_name(asked.preset),
         "Streamline loaded (manual hooking, no downloads)"
     );
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex });
-    Ok(InitOutcome { available: Available { dlss, framegen, reflex, fsr_framegen: false }, no_dlss, no_dlss_fg })
+    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, dlss_rr, framegen, reflex });
+    Ok(InitOutcome { available: Available { dlss, framegen, reflex, fsr_framegen: false, dlss_rr }, no_dlss, no_dlss_fg })
 }
 
 /// Logs whether a feature is supported, with its requirements; passes through the result.
@@ -1508,6 +1532,13 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
+    }
+    if plan.dlss_rr {
+        functions.dlssd_optimal = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetOptimalSettings", abi::SlDlssdGetOptimalSettings);
+        functions.dlssd_set_options = f!(abi::FEATURE_DLSS_RR, c"slDLSSDSetOptions", abi::SlDlssdSetOptions);
+        let ready = functions.dlssd_optimal.is_some() && functions.dlssd_set_options.is_some();
+        log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
+        DLSS_RR_READY.store(ready, Release);
     }
     let mut reflex_ok = false;
     if plan.reflex {
@@ -2844,6 +2875,139 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         mode,
         optimal: optimal_of_mode(mode),
         changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+        over_budget,
+    })
+}
+
+/// Checks whether the optional `sl.dlss_d.dll` plugin exists beside `sl.interposer.dll`.
+pub(crate) fn dlss_rr_plugin_available(requested: bool, dir: &std::path::Path) -> bool {
+    requested && dir.join("sl.dlss_d.dll").is_file()
+}
+
+/// True when NVIDIA DLSS Ray Reconstruction (`DARNER_DLSS_RR=1`) is loaded and ready.
+pub fn dlss_rr_ready() -> bool {
+    DLSS_RR_READY.load(Acquire)
+}
+
+/// Matches a compute shader hash against a comma-separated list of title RT
+/// denoiser hashes (`DARNER_RT_DENOISER_HASHES`), allowing DLSS-RR to replace
+/// the console's software spatial-temporal denoiser cleanly once G-buffer hooks
+/// are active.
+pub(crate) fn matches_rt_denoiser_hash(shader_hash: &str, configured_csv: &str) -> bool {
+    let needle = shader_hash.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    configured_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|h| h.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` when `DARNER_DLSS_RR=1` is ready and `shader_hash` is listed
+/// in `DARNER_RT_DENOISER_HASHES`.
+pub fn should_intercept_rt_denoiser(shader_hash: &str) -> bool {
+    if !dlss_rr_ready() {
+        return false;
+    }
+    static HASHES: OnceLock<String> = OnceLock::new();
+    let csv = HASHES.get_or_init(|| std::env::var("DARNER_RT_DENOISER_HASHES").unwrap_or_default());
+    matches_rt_denoiser_hash(shader_hash, csv)
+}
+
+/// Optional G-buffer surfaces required to evaluate DLSS Ray Reconstruction
+/// (`FEATURE_DLSS_RR`) alongside the standard DLSS color/depth/motion inputs.
+pub struct DlssRrInputs<'a> {
+    pub diffuse_albedo: Option<&'a (ID3D12Resource, u32)>,
+    pub specular_albedo: Option<&'a (ID3D12Resource, u32)>,
+    pub normal_roughness: Option<&'a (ID3D12Resource, u32)>,
+    pub specular_hit_distance: Option<&'a (ID3D12Resource, u32)>,
+    pub world_to_view: abi::Float4x4,
+    pub view_to_world: abi::Float4x4,
+}
+
+/// Evaluates `abi::FEATURE_DLSS_RR` when `sl.dlss_d.dll` is ready and all
+/// required G-buffer tags are available, falling back to `record_mode` if
+/// DLSS-RR is unavailable.
+pub fn record_dlss_rr(
+    list: *mut c_void,
+    textures: &Textures,
+    rr: &DlssRrInputs<'_>,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+) -> Result<Recorded, String> {
+    if !dlss_rr_ready() {
+        return record_mode(list, textures, camera, pre_exposure, id, None);
+    }
+    let (Some(sl), Some(plan), Some(functions)) = (SL.get(), PLAN.get(), FUNCTIONS.get()) else {
+        return record_mode(list, textures, camera, pre_exposure, id, None);
+    };
+    let Some(set_options) = functions.dlssd_set_options else {
+        return record_mode(list, textures, camera, pre_exposure, id, None);
+    };
+    let output = camera.output;
+    let mode = plan.asked.mode.sl_mode();
+    let preset = plan::resolve(plan.asked.preset, mode);
+    let mut opts = abi::DlssdOptions::new(mode, output, preset, rr.world_to_view, rr.view_to_world);
+    if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        opts.pre_exposure = pre_exposure;
+    }
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let mut calls = calls();
+    let token = frame_token(sl, &mut calls, id)?;
+    // SAFETY: valid viewport handle and initialized DlssdOptions struct.
+    let code = unsafe { set_options(&viewport, &opts) };
+    if code != 0 {
+        return Err(format!("slDLSSDSetOptions: {} ({code})", abi::result_name(code)));
+    }
+    let constants = camera.for_upscaling(dlss_planes_in_order()).constants(plan.asked.jitter, plan.asked.mvec);
+    // SAFETY: constants live through the call.
+    let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    if code != 0 {
+        return Err(format!("slSetConstants (DLSS-RR): {} ({code})", abi::result_name(code)));
+    }
+    let mut resources: Vec<(abi::Resource, u32, [u32; 2])> = Vec::with_capacity(10);
+    for (i, kind, size) in [
+        (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
+        (DEPTH, abi::BUFFER_DEPTH, camera.render),
+        (MOTION, abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+        (EXPOSURE, abi::BUFFER_EXPOSURE, [1, 1]),
+        (REACTIVE, abi::BUFFER_BIAS_CURRENT_COLOR_HINT, camera.render),
+        (OUTPUT, abi::BUFFER_SCALING_OUTPUT_COLOR, output),
+    ] {
+        if let Some((t, state)) = textures[i].as_ref() {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), kind, size));
+        }
+    }
+    for (surf, kind) in [
+        (rr.diffuse_albedo, abi::BUFFER_DIFFUSE_ALBEDO),
+        (rr.specular_albedo, abi::BUFFER_SPECULAR_ALBEDO),
+        (rr.normal_roughness, abi::BUFFER_NORMAL_ROUGHNESS),
+        (rr.specular_hit_distance, abi::BUFFER_SPECULAR_HIT_DISTANCE),
+    ] {
+        if let Some((t, state)) = surf {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), kind, camera.render));
+        }
+    }
+    let mut tags: Vec<abi::ResourceTag> = resources
+        .iter_mut()
+        .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size)))
+        .collect();
+    let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
+    inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    // SAFETY: open command list and tagged inputs valid for the duration of the call.
+    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS_RR, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let Some(over_budget) = evaluated(code) else {
+        return Err(format!("slEvaluateFeature(DLSS-RR): {} ({code})", abi::result_name(code)));
+    };
+    Ok(Recorded {
+        mode,
+        optimal: camera.render,
+        changed: false,
         jitter: constants.jitter_offset,
         mvec_scale: constants.mvec_scale,
         over_budget,
@@ -4656,5 +4820,22 @@ mod framegen_tests {
         assert_eq!(effective_reflex_mode(true, ReflexMode::Off), ReflexMode::On);
         assert_eq!(effective_reflex_mode(true, ReflexMode::On), ReflexMode::On);
         assert_eq!(effective_reflex_mode(true, ReflexMode::Boost), ReflexMode::Boost);
+    }
+
+    #[test]
+    fn dlss_rr_denoiser_hash_matcher_filters_configured_hashes() {
+        let csv = "0a1b2c3d4e5f6789, DEADBEEF12345678 , ";
+        assert!(matches_rt_denoiser_hash("0a1b2c3d4e5f6789", csv));
+        assert!(matches_rt_denoiser_hash("deadbeef12345678", csv));
+        assert!(!matches_rt_denoiser_hash("0000000000000000", csv));
+        assert!(!matches_rt_denoiser_hash("", csv));
+        assert!(!matches_rt_denoiser_hash("0a1b2c3d4e5f6789", ""));
+    }
+
+    #[test]
+    fn dlss_rr_requires_plugin_file_on_disk() {
+        let missing = std::path::Path::new("nonexistent-streamline-dir-darner-test");
+        assert!(!dlss_rr_plugin_available(true, missing));
+        assert!(!dlss_rr_plugin_available(false, missing));
     }
 }

@@ -39,6 +39,15 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets below the fastest efficiency class (E-cores on hybrid CPUs),
+/// if the processor has more than one class and at least two slower sets
+/// so background pools are not funnelled onto a single core.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    if slow.len() == sets.len() || slow.len() < 2 { Vec::new() } else { slow }
+}
+
 /// The sets of the fastest class from logical processor `from` on, if there
 /// are slower ones too.
 fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
@@ -169,6 +178,9 @@ pub(crate) fn place_process() {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            if !e_cores().is_empty() {
+                spawn_runtime_compile_watcher();
+            }
             return;
         };
         let sets = cpu_sets();
@@ -211,17 +223,21 @@ pub(crate) fn place_process() {
             submit_set = carved.unwrap_or(0),
             "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (DARNER_CACHE_CORES=1)"
         );
-        let watch = std::thread::Builder::new().name("darner-cores".to_owned()).spawn(|| {
-            keep_off_the_frames_cores("darner-cores");
-            loop {
-                keep_runtime_compiles_off_the_frames_cores();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
-        if let Err(error) = watch {
-            tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+        spawn_runtime_compile_watcher();
+    });
+}
+
+fn spawn_runtime_compile_watcher() {
+    let watch = std::thread::Builder::new().name("darner-cores".to_owned()).spawn(|| {
+        keep_off_the_frames_cores("darner-cores");
+        loop {
+            keep_runtime_compiles_off_the_frames_cores();
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     });
+    if let Err(error) = watch {
+        tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+    }
 }
 
 /// Where the process is not put on one half ([`place_process`]): on a processor of one core class
@@ -288,7 +304,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -331,11 +347,52 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     halves().filter(|_| PLACED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Whether background workers (pipeline compilers, DirectStorage decompression,
+/// texture prefetch, runtime background compiles) are steered onto efficiency
+/// cores on hybrid CPUs (`DARNER_E_CORE_BG`, on unless `0`). Keeps P-cores and
+/// laptop Dynamic Boost headroom free for the frame-critical thread chain.
+fn e_core_bg_enabled() -> bool {
+    crate::toggled!("DARNER_E_CORE_BG")
+}
+
+/// Efficiency-core CPU set ids on a hybrid processor when [`e_core_bg_enabled`].
+fn e_cores() -> &'static [u32] {
+    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    SLOW.get_or_init(|| {
+        if !e_core_bg_enabled() {
+            return Vec::new();
+        }
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        let slow = slow_of(&classes);
+        if !slow.is_empty() {
+            tracing::info!(
+                e_cores = slow.len(),
+                of = sets.len(),
+                "hybrid CPU: background workers and runtime compiles steered to efficiency cores (DARNER_E_CORE_BG=0: off)"
+            );
+        }
+        slow
+    })
+}
+
+/// CPU sets for background threads off the frames' cores: the other half where
+/// [`place_process`] placed the process on a dual-CCD CPU, else the efficiency
+/// cores on a hybrid P+E CPU.
+fn background_sets() -> Option<&'static [u32]> {
+    if let Some((_, rest)) = placed() {
+        return Some(rest.as_slice());
+    }
+    let slow = e_cores();
+    (!slow.is_empty()).then_some(slow)
+}
+
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the other CCD ([`place_process`]) or the efficiency cores on a hybrid CPU; nothing on a uniform unplaced CPU.
+/// Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -376,7 +433,7 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
     if fast.is_empty() {
         return;
     }
-    let back = placed().map(|h| &h.1);
+    let back = background_sets();
     let (list, n) = match (hold, back) {
         (true, _) => (fast.as_ptr(), fast.len() as u32),
         (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
@@ -390,9 +447,9 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
-/// the process was placed, else all of them.
+/// the process was placed, the efficiency cores on a hybrid CPU, else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {
-    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
+    background_sets().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), <[u32]>::len)
 }
 
 /// `DARNER_FAST_CORES`: 0: no thread asks; 1 (the default): the threads a
@@ -698,11 +755,19 @@ mod tests {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
+        assert_eq!(slow_of(&[(256, 1), (257, 1), (258, 0), (259, 0)]), [258, 259]);
+        // Three-tier hybrid (P + E + LP-E): both non-P classes are background sets.
+        assert_eq!(slow_of(&[(1, 2), (2, 1), (3, 0)]), [2, 3]);
+        // Single slow core or uniform CPU: empty (avoid funnelling all pools onto 1 core).
+        assert!(slow_of(&[(256, 1), (257, 1), (258, 0)]).is_empty());
+        assert!(slow_of(&[(256, 0), (257, 0)]).is_empty());
+        assert!(slow_of(&[]).is_empty());
         assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 4), [257]);
         assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 0), [256, 257]);
         assert!(fast_from(&[(256, 0, 0, 0), (257, 0, 4, 2)], 0).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| keep_off_the_frames_cores("test")).join().unwrap();
         std::thread::spawn(|| {
             hold_on_fast_cores(true);
             hold_on_fast_cores(false);

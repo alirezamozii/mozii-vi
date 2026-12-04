@@ -117,6 +117,45 @@ pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
+/// Converts `(page_index, taken_asking)` pairs and matching 16-bit dirty-part
+/// masks into sorted byte-address intervals `[start, end)`, coalescing
+/// adjacent or near-adjacent (`gap <= max_gap_bytes`) 4 KiB dirty runs so
+/// Tier-D shadow uploads issue far fewer `CopyBufferRegion` dispatches.
+pub(crate) fn coalesce_dirty_runs(
+    pages: &[(usize, u64)],
+    parts: &[u16],
+    max_gap_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    for (&(page, _), &mask) in pages.iter().zip(parts.iter()) {
+        if mask == 0 {
+            continue;
+        }
+        let base = page.saturating_mul(PAGE);
+        for (first, past) in part_runs(mask) {
+            let start = base.saturating_add(first * KERNEL_PAGE);
+            let end = base.saturating_add(past * KERNEL_PAGE);
+            if start < end {
+                intervals.push((start, end));
+            }
+        }
+    }
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        match coalesced.last_mut() {
+            Some((_, prev_end)) if start <= prev_end.saturating_add(max_gap_bytes) => {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => coalesced.push((start, end)),
+        }
+    }
+    coalesced
+}
+
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5594,9 +5633,15 @@ pub(crate) fn change_over() {
         return;
     }
     let started = std::time::Instant::now();
+    let mut spins = 0u32;
     while changes() == now && started.elapsed().as_millis() < 2 {
-        for _ in 0..50 {
-            std::hint::spin_loop();
+        if spins < 8 {
+            spins += 1;
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::yield_now();
         }
     }
 }
@@ -5611,8 +5656,12 @@ fn change_done() -> u64 {
             return now;
         }
         tries += 1;
-        if tries < 100 {
+        if tries < 16 {
             std::hint::spin_loop();
+            continue;
+        }
+        if tries < 64 {
+            std::thread::yield_now();
             continue;
         }
         if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
@@ -6274,6 +6323,7 @@ pub(crate) fn install() {
             // as before).
             if fault_asks() {
                 let began = std::time::Instant::now();
+                let mut spins = 0u32;
                 while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
                     if writable(at) {
                         #[cfg(feature = "diagnostics")]
@@ -6285,8 +6335,13 @@ pub(crate) fn install() {
                         );
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
-                    for _ in 0..64 {
-                        std::hint::spin_loop();
+                    if spins < 4 {
+                        spins += 1;
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::thread::yield_now();
                     }
                 }
             } else {
@@ -9888,5 +9943,40 @@ mod fast_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coalesce_dirty_runs_merges_adjacent_and_cross_page_runs() {
+        let pages = [(2usize, 10u64), (1usize, 5u64), (3usize, 12u64)];
+        // Page 1: trailing 4 KiB slice (bit 15); Page 2: first 4 KiB slice (bit 0) + bit 2; Page 3: empty.
+        let parts = [1u16 << 0 | 1u16 << 2, 1u16 << 15, 0];
+        let out = super::coalesce_dirty_runs(&pages, &parts, 0);
+        // Page 1 bit 15 ends at 2*PAGE == page 2 bit 0 start, so they merge seamlessly across the 64 KiB boundary.
+        assert_eq!(
+            out,
+            vec![
+                (1 * super::PAGE + 15 * super::KERNEL_PAGE, 2 * super::PAGE + 1 * super::KERNEL_PAGE),
+                (2 * super::PAGE + 2 * super::KERNEL_PAGE, 2 * super::PAGE + 3 * super::KERNEL_PAGE),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_dirty_runs_bridges_gaps_within_budget_and_splits_larger_ones() {
+        let pages = [(4usize, 1u64), (5usize, 1u64)];
+        // Page 4: bit 0 and bit 2 (gap = 4 KiB); Page 5: bit 0 (gap from page 4 bit 3 = 13 * 4 KiB = 52 KiB).
+        let parts = [(1u16 << 0) | (1u16 << 2), 1u16 << 0];
+        // With 4 KiB gap budget, page 4 merges [0..3), page 5 stays separate.
+        let out_small_gap = super::coalesce_dirty_runs(&pages, &parts, super::KERNEL_PAGE);
+        assert_eq!(
+            out_small_gap,
+            vec![
+                (4 * super::PAGE, 4 * super::PAGE + 3 * super::KERNEL_PAGE),
+                (5 * super::PAGE, 5 * super::PAGE + super::KERNEL_PAGE),
+            ]
+        );
+        // Whole mask collapses an entire page cleanly.
+        let whole = super::coalesce_dirty_runs(&[(10, 1)], &[super::WHOLE], 0);
+        assert_eq!(whole, vec![(10 * super::PAGE, 11 * super::PAGE)]);
     }
 }

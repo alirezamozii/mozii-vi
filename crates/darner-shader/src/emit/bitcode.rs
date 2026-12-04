@@ -30,6 +30,7 @@ pub(crate) enum Tag {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
     Void,
+    Half,
     Int(u32),
     Float,
     Double,
@@ -64,6 +65,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -111,6 +113,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -285,6 +289,9 @@ impl Module {
     pub fn void(&mut self) -> Ty {
         self.ty(TypeDef::Void)
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
@@ -339,6 +346,10 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -363,6 +374,18 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE-754 binary16 payload of a constant `half`, if constant.
+    #[allow(dead_code)]
+    pub fn half_value(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
                 _ => None,
             },
             _ => None,
@@ -857,6 +880,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -949,6 +973,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -1703,5 +1728,29 @@ mod tests {
                 fnv(&bytes)
             );
         }
+    }
+
+    #[test]
+    fn half_type_and_const_bitcode_records() {
+        let mut m = Module::default();
+        let void = m.void();
+        let f16 = m.half();
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let h1 = m.f16(0x3C00); // 1.0 in binary16
+        let h2 = m.f16(0x4000); // 2.0 in binary16
+        let sum = m.bin(b, Bin::Add, h1, h2);
+        let wide = m.cast(b, Cast::FpExt, sum, f32t);
+        let narrow = m.cast(b, Cast::FpTrunc, wide, f16);
+        assert_eq!(m.type_of(sum), f16);
+        assert_eq!(m.type_of(wide), f32t);
+        assert_eq!(m.type_of(narrow), f16);
+        assert_eq!(m.half_value(h1), Some(0x3C00));
+        m.terminate(b, Term::Ret);
+        let bytes = m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
+        assert_eq!(bytes.len() % 4, 0);
     }
 }

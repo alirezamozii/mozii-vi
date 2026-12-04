@@ -1528,11 +1528,13 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let _pix_send = crate::prof::pix(list, crate::prof::ZoneKind::ShadowSync, "Shadow:Send");
         let mut scratch = RecordScratchGuard::take();
         let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
         for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
+                crate::prof::record_pcie_upload(n as u64);
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
             }

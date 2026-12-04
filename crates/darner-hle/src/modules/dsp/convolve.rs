@@ -24,6 +24,8 @@
 
 const N: usize = 2048;
 const B: usize = 1024;
+const N_512: usize = 1024;
+const B_512: usize = 512;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
 use darner_simd::float::FloatKernels;
@@ -31,8 +33,60 @@ use darner_simd::float::FloatKernels;
 /// The fewest butterflies in a group that go to the vector kernel: one vector's.
 const WIDE_STAGE: usize = 8;
 
-/// A complex radix-2 FFT of 2048 points.
+/// `DARNER_AUDIO_AVX2=1` (opt-in; set by Ada 8 GB launchers): use runtime-dispatched
+/// AVX2+FMA complex-MAC kernels on x86-64 CPUs that advertise both features.
+/// Opt-in keeps default non-FMA bit-exactness with the scalar kernel (`DARNER_SIMD_FMA=0`).
+fn avx2_fma_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("DARNER_AUDIO_AVX2").as_deref().map(str::trim) != Some("1") {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+/// Runtime-dispatched AVX2+FMA complex multiply-accumulate (`yr += xr*hr - xi*hi`,
+/// `yi += xr*hi + xi*hr`) processing 8 bins per iteration with scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn complex_mac_avx2_fma(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = yr.len().min(yi.len()).min(xr.len()).min(xi.len()).min(hr.len()).min(hi.len());
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees all six slices have 8 readable/writable f32 lanes.
+        unsafe {
+            let v_xr = _mm256_loadu_ps(xr.as_ptr().add(i));
+            let v_xi = _mm256_loadu_ps(xi.as_ptr().add(i));
+            let v_hr = _mm256_loadu_ps(hr.as_ptr().add(i));
+            let v_hi = _mm256_loadu_ps(hi.as_ptr().add(i));
+            let v_yr = _mm256_loadu_ps(yr.as_ptr().add(i));
+            let v_yi = _mm256_loadu_ps(yi.as_ptr().add(i));
+            let real_acc = _mm256_fnmadd_ps(v_xi, v_hi, _mm256_fmadd_ps(v_xr, v_hr, v_yr));
+            let imag_acc = _mm256_fmadd_ps(v_xi, v_hr, _mm256_fmadd_ps(v_xr, v_hi, v_yi));
+            _mm256_storeu_ps(yr.as_mut_ptr().add(i), real_acc);
+            _mm256_storeu_ps(yi.as_mut_ptr().add(i), imag_acc);
+        }
+        i += 8;
+    }
+    while i < len {
+        yr[i] += xr[i] * hr[i] - xi[i] * hi[i];
+        yi[i] += xr[i] * hi[i] + xi[i] * hr[i];
+        i += 1;
+    }
+}
+
+/// A complex radix-2 FFT of `size` points (`1024` or `2048`).
 struct Fft {
+    size: usize,
     cos: Vec<f32>,
     sin: Vec<f32>,
     rev: Vec<u16>,
@@ -43,23 +97,21 @@ struct Fft {
     stage_sin: [Vec<f32>; 2],
 }
 
-fn fft() -> &'static Fft {
-    static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
-    FFT.get_or_init(|| {
-        let bits = N.trailing_zeros();
-        let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        let (cos, sin) = (0..N / 2)
+impl Fft {
+    fn build(size: usize) -> Self {
+        let bits = size.trailing_zeros();
+        let rev = (0..size).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..size / 2)
             .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
+                let a = -2.0 * std::f64::consts::PI * k as f64 / size as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        let (cos, sin): (Vec<f32>, Vec<f32>) = (cos, sin);
-        let mut stage_cos = vec![0f32; N - 1];
-        let mut stage_sin = [vec![0f32; N - 1], vec![0f32; N - 1]];
+        let mut stage_cos = vec![0f32; size - 1];
+        let mut stage_sin = [vec![0f32; size - 1], vec![0f32; size - 1]];
         let mut half = 1;
-        while half < N {
-            let step = N / (2 * half);
+        while half < size {
+            let step = size / (2 * half);
             for k in 0..half {
                 stage_cos[half - 1 + k] = cos[k * step];
                 stage_sin[0][half - 1 + k] = sin[k * step];
@@ -67,19 +119,34 @@ fn fft() -> &'static Fft {
             }
             half *= 2;
         }
-        Fft { cos, sin, rev, stage_cos, stage_sin }
-    })
+        Fft { size, cos, sin, rev, stage_cos, stage_sin }
+    }
+}
+
+fn fft() -> &'static Fft {
+    static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
+    FFT.get_or_init(|| Fft::build(N))
+}
+
+fn fft_512() -> &'static Fft {
+    static FFT512: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
+    FFT512.get_or_init(|| Fft::build(N_512))
+}
+
+fn fft_for_block(block: usize) -> &'static Fft {
+    if block == B_512 { fft_512() } else { fft() }
 }
 
 impl Fft {
     /// In place; `inverse` flips the sign of the exponent and does not scale.
     #[cfg(test)]
-    fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
+    fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
         self.run_with(re, im, inverse, darner_simd::float::float_kernels());
     }
 
-    fn run_with(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool, kernels: FloatKernels) {
-        for i in 0..N {
+    fn run_with(&self, re: &mut [f32], im: &mut [f32], inverse: bool, kernels: FloatKernels) {
+        let n = self.size;
+        for i in 0..n {
             let j = self.rev[i] as usize;
             if i < j {
                 re.swap(i, j);
@@ -88,12 +155,12 @@ impl Fft {
         }
         let sign = if inverse { -1.0 } else { 1.0 };
         let mut len = 2;
-        while len <= N {
+        while len <= n {
             let half = len / 2;
-            let step = N / len;
+            let step = n / len;
             if kernels.vector && half >= WIDE_STAGE {
                 let (wr, wi) = (&self.stage_cos[half - 1..len - 1], &self.stage_sin[usize::from(inverse)][half - 1..len - 1]);
-                for start in (0..N).step_by(len) {
+                for start in (0..n).step_by(len) {
                     let (ar, br) = re[start..start + len].split_at_mut(half);
                     let (ai, bi) = im[start..start + len].split_at_mut(half);
                     (kernels.butterflies)(ar, ai, br, bi, wr, wi);
@@ -101,7 +168,7 @@ impl Fft {
                 len *= 2;
                 continue;
             }
-            for start in (0..N).step_by(len) {
+            for start in (0..n).step_by(len) {
                 for k in 0..half {
                     let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
                     let (a, b) = (start + k, start + k + half);
@@ -117,105 +184,152 @@ impl Fft {
     }
 }
 
-/// One mono convolution stream's state.
+/// One convolution stream's state (mono or dual-channel stereo, 512- or 1024-frame blocks).
 pub(super) struct Convolver {
-    /// The response's windows: `parts` blocks of 1024 bins, split re/im.
+    block: usize,
+    channels: usize,
+    /// The response's windows: `parts` blocks of `block` bins per channel, split re/im.
     h_re: Vec<f32>,
     h_im: Vec<f32>,
     parts: usize,
-    /// The last `parts` input spectra, a ring; `head` is the newest.
-    x_re: Vec<f32>,
-    x_im: Vec<f32>,
-    head: usize,
-    /// Input blocks in a row that were silent: once the ring holds only
-    /// silence, the output is silence without any arithmetic.
-    quiet: usize,
+    /// Per-channel input spectrum rings; `head` is the newest slot.
+    x_re: [Vec<f32>; 2],
+    x_im: [Vec<f32>; 2],
+    head: [usize; 2],
+    /// Input blocks in a row that were silent per channel.
+    quiet: [usize; 2],
 }
 
 impl Convolver {
-    /// `None` when the response is not in the layout described above.
+    /// Default 1024-frame mono convolver; `None` when the response layout is invalid.
+    #[cfg(test)]
     pub(super) fn new(ir: &[f32]) -> Option<Self> {
-        if ir.is_empty() || !ir.len().is_multiple_of(N) {
+        Self::new_for_stream(ir, B, 1)
+    }
+
+    /// Creates a mono or stereo convolver for `block` in `{512, 1024}` and
+    /// `channels` in `{1, 2}`.
+    pub(super) fn new_for_stream(ir: &[f32], block: usize, channels: usize) -> Option<Self> {
+        if !matches!(block, B_512 | B) || !matches!(channels, 1 | 2) {
             return None;
         }
-        let mut blocks = ir.len() / N;
-        if ir[(blocks - 1) * N].to_bits() == TRAILER {
+        let n = block * 2;
+        if ir.is_empty() || !ir.len().is_multiple_of(n) {
+            return None;
+        }
+        let mut blocks = ir.len() / n;
+        if ir[(blocks - 1) * n].to_bits() == TRAILER {
             blocks -= 1;
         }
         // trailing windows of zeros add nothing
-        while blocks > 0 && ir[(blocks - 1) * N..blocks * N].iter().all(|&v| v == 0.0) {
+        while blocks > 0 && ir[(blocks - 1) * n..blocks * n].iter().all(|&v| v == 0.0) {
             blocks -= 1;
         }
         let parts = blocks.max(1);
-        let mut h_re = vec![0f32; parts * B];
-        let mut h_im = vec![0f32; parts * B];
+        let mut h_re = vec![0f32; parts * block];
+        let mut h_im = vec![0f32; parts * block];
         for k in 0..blocks {
-            let block = &ir[k * N..(k + 1) * N];
-            for bin in 0..B {
-                let (r, i) = (block[2 * bin], block[2 * bin + 1]);
+            let blk = &ir[k * n..(k + 1) * n];
+            for bin in 0..block {
+                let (r, i) = (blk[2 * bin], blk[2 * bin + 1]);
                 // a non-finite value is not response data; leave it out
-                h_re[k * B + bin] = if r.is_finite() { r } else { 0.0 };
-                h_im[k * B + bin] = if i.is_finite() { i } else { 0.0 };
+                h_re[k * block + bin] = if r.is_finite() { r } else { 0.0 };
+                h_im[k * block + bin] = if i.is_finite() { i } else { 0.0 };
             }
         }
+        let ring = parts * block;
         Some(Self {
+            block,
+            channels,
             h_re,
             h_im,
             parts,
-            x_re: vec![0f32; parts * B],
-            x_im: vec![0f32; parts * B],
-            head: 0,
-            quiet: usize::MAX,
+            x_re: [vec![0f32; ring], if channels == 2 { vec![0f32; ring] } else { Vec::new() }],
+            x_im: [vec![0f32; ring], if channels == 2 { vec![0f32; ring] } else { Vec::new() }],
+            head: [0, 0],
+            quiet: [usize::MAX, usize::MAX],
         })
     }
 
-    /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
+    /// One block: `block * channels` input samples in, `block * channels` output samples out.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         self.process_with(input, output, gain, darner_simd::float::float_kernels());
     }
 
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
+        if self.channels == 1 {
+            self.process_channel(0, input, output, gain, kernels);
+            return;
+        }
+        let b = self.block;
+        let mut ch_in = [0f32; B];
+        let mut ch_out = [0f32; B];
+        for ch in 0..2 {
+            for i in 0..b {
+                ch_in[i] = input.get(i * 2 + ch).copied().unwrap_or(0.0);
+            }
+            self.process_channel(ch, &ch_in[..b], &mut ch_out[..b], gain, kernels);
+            for i in 0..b {
+                if let Some(slot) = output.get_mut(i * 2 + ch) {
+                    *slot = ch_out[i];
+                }
+            }
+        }
+    }
+
+    fn process_channel(&mut self, ch: usize, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
+        let b = self.block;
+        let n = b * 2;
+        let fft = fft_for_block(b);
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
-        self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
-        self.head = (self.head + 1) % self.parts;
-        let slot = self.head * B;
+        self.quiet[ch] = if silent { self.quiet[ch].saturating_add(1) } else { 0 };
+        self.head[ch] = (self.head[ch] + 1) % self.parts;
+        let slot = self.head[ch] * b;
         if silent {
-            self.x_re[slot..slot + B].fill(0.0);
-            self.x_im[slot..slot + B].fill(0.0);
-            if self.quiet >= self.parts {
+            self.x_re[ch][slot..slot + b].fill(0.0);
+            self.x_im[ch][slot..slot + b].fill(0.0);
+            if self.quiet[ch] >= self.parts {
                 output.fill(0.0);
                 return;
             }
         } else {
             let mut re = [0f32; N];
             let mut im = [0f32; N];
-            for (r, &v) in re.iter_mut().zip(input) {
+            for (r, &v) in re[..n].iter_mut().zip(input) {
                 *r = if v.is_finite() { v } else { 0.0 };
             }
-            fft().run_with(&mut re, &mut im, false, kernels);
-            self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
-            self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
+            fft.run_with(&mut re[..n], &mut im[..n], false, kernels);
+            self.x_re[ch][slot..slot + b].copy_from_slice(&re[..b]);
+            self.x_im[ch][slot..slot + b].copy_from_slice(&im[..b]);
         }
         // sum over k of X[t-k] * H[k]
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
+        let use_avx2 = kernels.vector && avx2_fma_enabled();
         for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
-            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            (kernels.complex_mac)(&mut yr[..B], &mut yi[..B], xr, xi, hr, hi);
+            let x = ((self.head[ch] + self.parts - k) % self.parts) * b;
+            let h = k * b;
+            let (xr, xi) = (&self.x_re[ch][x..x + b], &self.x_im[ch][x..x + b]);
+            let (hr, hi) = (&self.h_re[h..h + b], &self.h_im[h..h + b]);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: `avx2_fma_enabled()` verified CPUID AVX2 + FMA support.
+                unsafe { complex_mac_avx2_fma(&mut yr[..b], &mut yi[..b], xr, xi, hr, hi) };
+                continue;
+            }
+            let _ = use_avx2;
+            (kernels.complex_mac)(&mut yr[..b], &mut yi[..b], xr, xi, hr, hi);
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
-        for bin in 1..B {
-            yr[N - bin] = yr[bin];
-            yi[N - bin] = -yi[bin];
+        for bin in 1..b {
+            yr[n - bin] = yr[bin];
+            yi[n - bin] = -yi[bin];
         }
         yi[0] = 0.0;
-        fft().run_with(&mut yr, &mut yi, true, kernels);
-        let scale = gain / N as f32;
-        let n = output.len().min(B);
-        (kernels.scale)(&mut output[..n], &yr[B..B + n], scale);
+        fft.run_with(&mut yr[..n], &mut yi[..n], true, kernels);
+        let scale = gain / n as f32;
+        let out_n = output.len().min(b);
+        (kernels.scale)(&mut output[..out_n], &yr[b..b + out_n], scale);
     }
 }
 
@@ -223,25 +337,32 @@ impl Convolver {
 /// the title's responses were found to be laid out.
 #[cfg(test)]
 pub(super) fn layout(ir: &[f32]) -> Vec<f32> {
+    layout_block(ir, B)
+}
+
+#[cfg(test)]
+pub(super) fn layout_block(ir: &[f32], block: usize) -> Vec<f32> {
+    let n = block * 2;
+    let fft = fft_for_block(block);
     // one window more than the response has blocks: its first half holds the last block
-    let blocks = ir.len().div_ceil(B) + 1;
-    let mut out = vec![0f32; (blocks + 1) * N];
+    let blocks = ir.len().div_ceil(block) + 1;
+    let mut out = vec![0f32; (blocks + 1) * n];
     for k in 0..blocks {
-        let mut re = [0f32; N];
-        let mut im = [0f32; N];
+        let mut re = vec![0f32; n];
+        let mut im = vec![0f32; n];
         for (i, r) in re.iter_mut().enumerate() {
-            let t = (k * B + i) as isize - B as isize;
+            let t = (k * block + i) as isize - block as isize;
             if t >= 0 && (t as usize) < ir.len() {
                 *r = ir[t as usize];
             }
         }
-        fft().run(&mut re, &mut im, false);
-        for bin in 0..B {
-            out[k * N + 2 * bin] = re[bin];
-            out[k * N + 2 * bin + 1] = if bin == 0 { 0.0 } else { im[bin] };
+        fft.run(&mut re, &mut im, false);
+        for bin in 0..block {
+            out[k * n + 2 * bin] = re[bin];
+            out[k * n + 2 * bin + 1] = if bin == 0 { 0.0 } else { im[bin] };
         }
     }
-    out[blocks * N] = f32::from_bits(TRAILER);
+    out[blocks * n] = f32::from_bits(TRAILER);
     out
 }
 
@@ -303,6 +424,59 @@ mod tests {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn supports_512_frame_blocks_and_stereo_channels() {
+        // 512-frame mono convolution matches direct convolution.
+        let ir = [0.0, 0.5, 0.25];
+        let mut c512 = Convolver::new_for_stream(&layout_block(&ir, B_512), B_512, 1).unwrap();
+        let input: Vec<f32> = (0..B_512).map(|i| ((i * 7 % 19) as f32 - 9.0) / 10.0).collect();
+        let mut got = vec![0f32; B_512];
+        c512.process(&input, &mut got, 1.0);
+        for n in 2..B_512 {
+            let want = input[n - 1] * 0.5 + input[n - 2] * 0.25;
+            assert!((got[n] - want).abs() < 1e-3, "512-frame sample {n}: {} vs {want}", got[n]);
+        }
+        // Stereo interleaved 1024-frame convolution isolates L and R cleanly.
+        let mut stereo = Convolver::new_for_stream(&layout(&[0.0, 1.0]), B, 2).unwrap();
+        let mut st_in = vec![0f32; B * 2];
+        for i in 0..B {
+            st_in[i * 2] = 0.5;
+            st_in[i * 2 + 1] = -0.25;
+        }
+        let mut st_out = vec![0f32; B * 2];
+        stereo.process(&st_in, &mut st_out, 1.0);
+        for i in 2..B {
+            assert!((st_out[i * 2] - 0.5).abs() < 1e-3);
+            assert!((st_out[i * 2 + 1] + 0.25).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn avx2_fma_complex_mac_matches_scalar_within_tolerance() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            let n = 35usize; // exercises 4 full 8-wide SIMD chunks + 3-lane scalar tail
+            let xr: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin()).collect();
+            let xi: Vec<f32> = (0..n).map(|i| (i as f32 * 0.29).cos()).collect();
+            let hr: Vec<f32> = (0..n).map(|i| (i as f32 * 0.17 - 1.0) * 0.25).collect();
+            let hi: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11 + 0.5) * 0.25).collect();
+            let mut yr_s = vec![0.1f32; n];
+            let mut yi_s = vec![-0.2f32; n];
+            let mut yr_v = yr_s.clone();
+            let mut yi_v = yi_s.clone();
+            for i in 0..n {
+                yr_s[i] += xr[i] * hr[i] - xi[i] * hi[i];
+                yi_s[i] += xr[i] * hi[i] + xi[i] * hr[i];
+            }
+            // SAFETY: CPUID AVX2 + FMA support checked directly above.
+            unsafe { complex_mac_avx2_fma(&mut yr_v, &mut yi_v, &xr, &xi, &hr, &hi) };
+            for i in 0..n {
+                assert!((yr_s[i] - yr_v[i]).abs() < 1e-5, "yr[{i}] mismatch");
+                assert!((yi_s[i] - yi_v[i]).abs() < 1e-5, "yi[{i}] mismatch");
+            }
+        }
     }
 
     /// One block's time, scalar kernels against vector ones, for responses

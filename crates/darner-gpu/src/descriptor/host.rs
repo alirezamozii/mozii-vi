@@ -8504,13 +8504,22 @@ fn make_twinned(
                     let twin = crate::resource::twin_plane_resource(resource)?;
                     Some((twin, twin_uav(twin, desc.as_ref())?))
                 });
-            let texture = match twin {
+            let has_twin = twin.is_some();
+            let mut texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
                     twin
                 }
                 None => texture,
             };
+            if !has_twin
+                && crate::resource::lazy_uav_on()
+                // SAFETY: `texture` is a live `ID3D12Resource`.
+                && (unsafe { texture.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+                && let Some(promoted) = crate::resource::promote_uav_on_bind(resource)
+            {
+                texture = promoted;
+            }
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }

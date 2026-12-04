@@ -1,0 +1,5 @@
+{
+  "name": "Darner Configurator",
+  "description": "Web configuration, hardware tier advisor, F1 menu editor, key bindings editor, and launcher builder for the Darner Xbox Series X|S emulator.",
+  "requestFramePermissions": []
+}

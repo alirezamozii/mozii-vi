@@ -191,9 +191,18 @@ pub extern "system" fn XDspActivate(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
+    let convolver = if convolve_on()
+        && kind == CONVOLUTION
+        && matches!(channels, 1 | 2)
+        && matches!(frames, 0x200 | 0x400)
+        && !ir.is_null()
+    {
         // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+        convolve::Convolver::new_for_stream(
+            unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) },
+            frames as usize,
+            channels as usize,
+        )
     } else {
         None
     };

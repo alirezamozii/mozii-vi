@@ -236,7 +236,10 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = TLS_WORDS
+            .with(|tls| tls.borrow_mut().pop())
+            .or_else(|| held(&WORDS).pop())
+            .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
@@ -266,8 +269,12 @@ impl Front {
     }
 }
 
-/// Streams' memory to use again.
+/// Streams' memory to use again (global overflow pool).
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Per-thread word buffer cache eliminating global mutex locks during hot list recording.
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
@@ -464,11 +471,27 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+    let mut overflow = Vec::new();
+    TLS_WORDS.with(|tls| {
+        let mut tls = tls.borrow_mut();
+        for mut s in streams {
+            if s.capacity() > 16 * CHUNK {
+                continue;
+            }
             s.clear();
-            words.push(s);
+            if tls.len() < 16 {
+                tls.push(s);
+            } else {
+                overflow.push(s);
+            }
+        }
+    });
+    if !overflow.is_empty() {
+        let mut words = held(&WORDS);
+        for s in overflow {
+            if words.len() < 1024 {
+                words.push(s);
+            }
         }
     }
 }
@@ -749,6 +772,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+const SHADING_RATE: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -884,6 +908,14 @@ extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+}
+extern "system" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
+    let given = !combiners.is_null();
+    front(this).put_with(
+        SHADING_RATE,
+        &[u64::from(rate) | u64::from(given) << 32],
+        &[bytes_of(combiners, usize::from(given))],
+    );
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
@@ -1021,6 +1053,7 @@ fn binds_only(op: u64) -> bool {
         VIEWPORTS,
         SCISSORS,
         BLEND_FACTOR,
+        SHADING_RATE,
         HEAPS,
         COMPUTE_CONSTANTS,
         GRAPHICS_CONSTANTS,
@@ -1115,6 +1148,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+            SHADING_RATE => {
+                let given = (w[0] >> 32) as usize;
+                super::shading_rate(list, w[0] as u32, at(w, 1, given));
+            }
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
             COMPUTE_CONSTANTS => {
                 state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
@@ -1195,7 +1232,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 55] = [
+const MINE: [(usize, *const ()); 56] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (11, clear_state as *const ()),
@@ -1248,6 +1285,7 @@ const MINE: [(usize, *const ()); 55] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync as *const ()),
     (130, sync as *const ()),

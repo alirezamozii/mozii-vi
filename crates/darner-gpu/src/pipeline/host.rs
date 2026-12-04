@@ -436,6 +436,90 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `DARNER_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// Optional NVAPI Shader Execution Reordering fake-UAV root parameter
+    /// (`u0, space 2147420894`) appended when `DARNER_HW_RT_SER=1` emitted
+    /// `NvReorderThread` hints into this stage's DXIL.
+    pub(crate) nvapi_ser_param: Option<u32>,
+}
+
+/// `nvapi_QueryInterface` ordinal for `NvAPI_D3D12_SetNvShaderExtnSlotSpace`.
+pub(crate) const NVAPI_SET_EXTN_SLOT_SPACE_ID: u32 = 0xAC2D_FEB5;
+
+/// Dynamically resolves `NvAPI_D3D12_SetNvShaderExtnSlotSpace(device, u0, space 2147420894)`
+/// from `nvapi64.dll` once per device before PSO creation for SER-enabled shaders.
+/// Fails soft (no-op returning `false`) on non-NVIDIA GPUs or drivers without NVAPI.
+fn ensure_nvapi_ser_slot(device: &ID3D12Device) -> bool {
+    use std::sync::OnceLock;
+    use windows::core::Interface;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    type QueryInterfaceFn = unsafe extern "C" fn(id: u32) -> *const std::ffi::c_void;
+    type SetExtnSlotSpaceFn =
+        unsafe extern "C" fn(p_dev: *mut std::ffi::c_void, uav_slot: u32, uav_space: u32) -> i32;
+
+    static REGISTERED_DEV: OnceLock<(usize, bool)> = OnceLock::new();
+    let raw_dev = device.as_raw() as usize;
+    if let Some(&(dev, ok)) = REGISTERED_DEV.get()
+        && dev == raw_dev
+    {
+        return ok;
+    }
+
+    let ok = (|| -> bool {
+        let wide: [u16; 12] = [
+            b'n' as u16, b'v' as u16, b'a' as u16, b'p' as u16, b'i' as u16, b'6' as u16,
+            b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: NUL-terminated system DLL name; handle stays resident for process life.
+        let module = unsafe {
+            let existing = GetModuleHandleW(wide.as_ptr());
+            if !existing.is_null() {
+                existing
+            } else {
+                LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            }
+        };
+        if module.is_null() {
+            return false;
+        }
+        // SAFETY: `nvapi64.dll` exports `nvapi_QueryInterface` by name.
+        let qi_ptr = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) };
+        let Some(qi_raw) = qi_ptr else {
+            return false;
+        };
+        // SAFETY: `nvapi_QueryInterface` has signature `extern "C" fn(u32) -> *const c_void`.
+        let qi: QueryInterfaceFn = unsafe { std::mem::transmute(qi_raw) };
+        // SAFETY: querying documented `NvAPI_D3D12_SetNvShaderExtnSlotSpace` interface ID.
+        let set_ptr = unsafe { qi(NVAPI_SET_EXTN_SLOT_SPACE_ID) };
+        if set_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `NvAPI_D3D12_SetNvShaderExtnSlotSpace` matches `SetExtnSlotSpaceFn`.
+        let set_slot: SetExtnSlotSpaceFn = unsafe { std::mem::transmute(set_ptr) };
+        // SAFETY: `device.as_raw()` is a live `ID3D12Device` COM pointer.
+        let status = unsafe {
+            set_slot(
+                device.as_raw(),
+                darner_shader::emit::NVAPI_EXT_UAV_SLOT,
+                darner_shader::emit::NVAPI_EXT_UAV_SPACE,
+            )
+        };
+        if status == 0 {
+            tracing::info!(
+                slot = darner_shader::emit::NVAPI_EXT_UAV_SLOT,
+                space = darner_shader::emit::NVAPI_EXT_UAV_SPACE,
+                "NVAPI: registered Shader Execution Reordering (SER) fake-UAV extension slot"
+            );
+            true
+        } else {
+            tracing::warn!(status, "NVAPI: NvAPI_D3D12_SetNvShaderExtnSlotSpace returned non-zero");
+            false
+        }
+    })();
+    let _ = REGISTERED_DEV.set((raw_dev, ok));
+    ok
 }
 
 impl Stage {
@@ -551,6 +635,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                nvapi_ser_param: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -664,6 +749,21 @@ impl HostPipeline {
                     MaxLOD: s.max_lod,
                     ShaderRegister: n as u32,
                     RegisterSpace: SAMPLER_SPACE,
+                    ShaderVisibility: visibility,
+                });
+            }
+            if t.ray_queries.nvapi_ser {
+                ensure_nvapi_ser_slot(&host.device);
+                stage.nvapi_ser_param = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: darner_shader::emit::NVAPI_EXT_UAV_SLOT,
+                            RegisterSpace: darner_shader::emit::NVAPI_EXT_UAV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
                     ShaderVisibility: visibility,
                 });
             }
@@ -3518,5 +3618,12 @@ mod tests {
         // SAFETY: valid graphics PSO desc.
         unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
             .expect("color-only stream with ForcedSampleCount=1 must build PSO");
+    }
+
+    #[test]
+    fn nvapi_ser_extension_constants_match_nvidia_abi() {
+        assert_eq!(NVAPI_SET_EXTN_SLOT_SPACE_ID, 0xAC2D_FEB5);
+        assert_eq!(darner_shader::emit::NVAPI_EXT_UAV_SLOT, 0);
+        assert_eq!(darner_shader::emit::NVAPI_EXT_UAV_SPACE, 2_147_420_894);
     }
 }

@@ -716,6 +716,77 @@ pub(super) fn pre_clamp_barriers<const N: usize>(
     (out, len)
 }
 
+/// Whether `DARNER_WORK_GRAPHS=1` is explicitly enabled.
+#[inline]
+pub(crate) fn work_graphs_asked() -> bool {
+    crate::asked_for!("DARNER_WORK_GRAPHS")
+}
+
+/// Host `D3D12_FEATURE_DATA_D3D12_OPTIONS21::WorkGraphsTier` (`0` = unsupported,
+/// `1` = Tier 1.0 Graphics/Compute Work Graphs).
+#[inline]
+pub(crate) fn work_graphs_tier() -> u32 {
+    host().map_or(0, |h| h.device_caps().work_graphs_tier)
+}
+
+/// True when `DARNER_WORK_GRAPHS=1` and the host adapter supports Work Graphs
+/// Tier 1.0 or higher.
+#[inline]
+pub(crate) fn work_graphs_enabled() -> bool {
+    work_graphs_asked() && work_graphs_tier() >= 1
+}
+
+/// Logical producer/consumer node kind within a chained GPU indirect /
+/// compute graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkGraphNodeKind {
+    /// Entry compute node clamping indirect records or evaluating culling.
+    ClampOrCull,
+    /// Intermediate compute node generating secondary dispatch arguments.
+    ComputeGenerate,
+    /// Terminal indirect draw/dispatch node consuming upstream records.
+    IndirectExecute,
+}
+
+/// Single node inside a planned chained dispatch sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkGraphNode {
+    pub(crate) id: u32,
+    pub(crate) kind: WorkGraphNodeKind,
+    pub(crate) parent: Option<u32>,
+    pub(crate) max_records: u32,
+}
+
+/// Planned execution strategy for a chain of compute -> compute ->
+/// `ExecuteIndirect` passes. When `work_graphs_tier >= 1`, adjacent
+/// producer/consumer nodes collapse into a single Work Graph dispatch node
+/// chain, eliminating intermediate `ExecuteIndirect` barriers and CPU synchronization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkGraphDispatchPlan {
+    pub(crate) use_work_graph: bool,
+    pub(crate) intermediate_barriers_saved: u32,
+    pub(crate) nodes: Vec<WorkGraphNode>,
+}
+
+impl WorkGraphDispatchPlan {
+    /// Builds a chained execution plan for `nodes` given host `tier` and the
+    /// `DARNER_WORK_GRAPHS=1` override. Falls back to discrete passes when
+    /// `tier == 0`, `!enabled`, or fewer than two linked nodes exist.
+    pub(crate) fn build_for_tier(enabled: bool, tier: u32, nodes: &[WorkGraphNode]) -> Self {
+        let chained = enabled && tier >= 1 && nodes.len() >= 2 && nodes.iter().skip(1).any(|n| n.parent.is_some());
+        let saved = if chained {
+            nodes.iter().skip(1).filter(|n| n.parent.is_some()).count() as u32
+        } else {
+            0
+        };
+        Self {
+            use_work_graph: chained,
+            intermediate_barriers_saved: saved,
+            nodes: nodes.to_vec(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4047,6 +4118,43 @@ void main() {
         };
         assert_eq!(total_hits, 7, "both GPU-written indirect records (3 + 4) must run");
         assert_eq!(spent, 7 * 64, "both back-to-back clamps must charge the shared budget");
+    }
+
+    #[test]
+    fn work_graph_dispatch_plan_collapses_chained_nodes_only_when_tier_supported() {
+        let nodes = [
+            WorkGraphNode {
+                id: 0,
+                kind: WorkGraphNodeKind::ClampOrCull,
+                parent: None,
+                max_records: 256,
+            },
+            WorkGraphNode {
+                id: 1,
+                kind: WorkGraphNodeKind::ComputeGenerate,
+                parent: Some(0),
+                max_records: 256,
+            },
+            WorkGraphNode {
+                id: 2,
+                kind: WorkGraphNodeKind::IndirectExecute,
+                parent: Some(1),
+                max_records: 128,
+            },
+        ];
+
+        let off = WorkGraphDispatchPlan::build_for_tier(false, 1, &nodes);
+        assert!(!off.use_work_graph);
+        assert_eq!(off.intermediate_barriers_saved, 0);
+
+        let legacy_gpu = WorkGraphDispatchPlan::build_for_tier(true, 0, &nodes);
+        assert!(!legacy_gpu.use_work_graph);
+        assert_eq!(legacy_gpu.intermediate_barriers_saved, 0);
+
+        let wg = WorkGraphDispatchPlan::build_for_tier(true, 1, &nodes);
+        assert!(wg.use_work_graph);
+        assert_eq!(wg.intermediate_barriers_saved, 2);
+        assert_eq!(wg.nodes.len(), 3);
     }
 }
 

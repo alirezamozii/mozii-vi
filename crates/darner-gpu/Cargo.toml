@@ -36,6 +36,9 @@ bench-remote = []
 # The frame recorder (`DARNER_RECORD`, crate::replay::record) without the rest of diagnostics:
 # the offline player stays in diagnostics builds.
 record = []
+# Lightweight zone timing & PCIe/draw/sync telemetry counters for external profilers
+# and the F3 HUD (`cargo build -p darner --features darner-gpu/tracy`).
+tracy = []
 
 [lints]
 workspace = true

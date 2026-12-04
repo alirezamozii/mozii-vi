@@ -69,6 +69,101 @@ pub(super) struct OwnBits {
     pub alike: HashSet<Value>,
 }
 
+/// Static descriptor-slot ownership proof (`DARNER_ZERO_DIRTY_MARKS=1`).
+///
+/// Determines which sampled texture heap handles originate solely from
+/// read-only SRV tables (no UAV bindings/stores overlapping the slot or
+/// program), allowing [`Lower::heap_handle_noted`] to omit runtime
+/// `InterlockedOr` `SLOT_SAMPLED` atomics safely.
+#[derive(Debug, Default)]
+pub(super) struct StaticSlotOwnership {
+    /// Whether the program contains any UAV write or image/buffer store.
+    pub has_uav_activity: bool,
+    /// `(user_data, dword)` entries in root tables proven strictly read-only
+    /// SRV/CBV slots with no overlapping `ResourceType::Uav` binding.
+    pub readonly_table_slots: HashSet<(u32, u32)>,
+    /// Count of sampled handles whose runtime `SLOT_SAMPLED` atomic mark was
+    /// statically eliminated.
+    pub eliminated_marks: u32,
+}
+
+impl StaticSlotOwnership {
+    pub(super) fn analyze(
+        p: &Program,
+        layout: &[crate::native::RootParam],
+        used: &[crate::native::UsedResource],
+    ) -> Self {
+        use crate::native::{ResourceType, RootType};
+        let mut has_uav_activity = used.iter().any(|u| u.kind == ResourceType::Uav);
+        if !has_uav_activity {
+            for blk in &p.blocks {
+                for inst in &blk.insts {
+                    let name = inst.name();
+                    if name.contains("_store") || name.contains("_atomic") {
+                        has_uav_activity = true;
+                        break;
+                    }
+                }
+                if has_uav_activity {
+                    break;
+                }
+            }
+        }
+        let mut readonly_table_slots = HashSet::new();
+        for u in used {
+            if u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Cbv) {
+                let overlapped_by_uav = used.iter().any(|other| {
+                    other.root == RootType::Table
+                        && other.kind == ResourceType::Uav
+                        && other.user_data == u.user_data
+                        && other.table_offset_dwords == u.table_offset_dwords
+                });
+                if !overlapped_by_uav {
+                    readonly_table_slots.insert((u.user_data, u.table_offset_dwords));
+                }
+            }
+        }
+        // Only suppress dynamic heap/resource marks across non-table sources when
+        // the shader provably performs no UAV or store activity at all.
+        let _ = layout;
+        Self {
+            has_uav_activity,
+            readonly_table_slots,
+            eliminated_marks: 0,
+        }
+    }
+
+    pub(super) fn is_readonly_source(
+        &self,
+        src: &crate::resource::Source,
+        scalar: &HashMap<crate::resource::Site, crate::resource::Address>,
+        layout: &[crate::native::RootParam],
+    ) -> bool {
+        use crate::native::RootType;
+        use crate::resource::Source;
+        let check_leaf = |leaf: &Source| match leaf {
+            Source::Loaded { load, first } => {
+                let Some(addr) = scalar.get(load) else {
+                    return false;
+                };
+                let Some(rp) = layout.get(addr.param) else {
+                    return false;
+                };
+                match rp.root {
+                    RootType::Table => {
+                        let dword = (addr.offset / 4) + u32::from(*first);
+                        self.readonly_table_slots.contains(&(rp.user_data, dword))
+                    }
+                    RootType::ResourceHeap => !self.has_uav_activity,
+                    _ => false,
+                }
+            }
+            _ => !self.has_uav_activity,
+        };
+        src.leaves().into_iter().all(check_leaf)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum User {
     Inst(usize, usize),
@@ -910,5 +1005,50 @@ mod tests {
         let p = light_loop(true, &[ADD_BIT_NUMBER], &[0xD834_0000, 0x0000_0505], &[]);
         assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "ds_write_b32"));
         assert!(found(&p).totals.is_empty());
+    }
+
+    #[test]
+    fn static_slot_ownership_eliminates_readonly_table_srvs_and_keeps_uav_slots() {
+        use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+        use crate::resource::{Address, Site, Source};
+
+        let p = light_loop(true, &[ADD_BIT_NUMBER], &[], &[]);
+        let layout = [
+            RootParam { slot: 0, root: RootType::Table, user_data: 0, dwords: 1 },
+            RootParam { slot: 1, root: RootType::ResourceHeap, user_data: 1, dwords: 1 },
+        ];
+        let used_ro = [UsedResource {
+            root: RootType::Table,
+            kind: ResourceType::Srv,
+            user_data: 0,
+            table_offset_dwords: 2,
+        }];
+        let own_ro = StaticSlotOwnership::analyze(&p, &layout, &used_ro);
+        assert!(!own_ro.has_uav_activity);
+        let mut scalar = HashMap::new();
+        let site = Site(0, 0);
+        scalar.insert(site, Address { param: 0, offset: 8 });
+        let src_table = Source::Loaded { load: site, first: 0 };
+        assert!(own_ro.is_readonly_source(&src_table, &scalar, &layout));
+
+        // Adding a UAV on the same `(user_data=0, dword=2)` disables mark elimination there,
+        // and any UAV activity blocks blanket ResourceHeap mark elimination.
+        let used_rw = [
+            used_ro[0],
+            UsedResource {
+                root: RootType::Table,
+                kind: ResourceType::Uav,
+                user_data: 0,
+                table_offset_dwords: 2,
+            },
+        ];
+        let own_rw = StaticSlotOwnership::analyze(&p, &layout, &used_rw);
+        assert!(own_rw.has_uav_activity);
+        assert!(!own_rw.is_readonly_source(&src_table, &scalar, &layout));
+        let mut scalar_heap = HashMap::new();
+        let hsite = Site(0, 1);
+        scalar_heap.insert(hsite, Address { param: 1, offset: 0 });
+        assert!(!own_rw.is_readonly_source(&Source::Loaded { load: hsite, first: 0 }, &scalar_heap, &layout));
+        assert!(own_ro.is_readonly_source(&Source::Loaded { load: hsite, first: 0 }, &scalar_heap, &layout));
     }
 }

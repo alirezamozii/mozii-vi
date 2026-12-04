@@ -23,8 +23,10 @@
 # the PATH or in Program Files\LLVM is taken otherwise.
 param(
     [Parameter(Mandatory = $true, Position = 0)][ValidateSet('instrument', 'use')][string]$Step,
+    [ValidateSet('release', 'release-max')][string]$Profile = 'release',
     [string]$Data = '',
-    [string]$TargetDir = ''
+    [string]$TargetDir = '',
+    [switch]$Bolt
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -32,9 +34,9 @@ if (-not $Data) { $Data = Join-Path $root 'target\pgo-data' }
 if ($Data -match '\s') { throw "the profile folder's path has a space in it ($Data): pass -Data <folder>" }
 if (Get-Process darner -ErrorAction SilentlyContinue) { throw 'the game is running: close it first' }
 New-Item -ItemType Directory -Force $Data | Out-Null
-$build = @('build', '--release', '--locked', '-p', 'darner')
+$build = @('build', '--profile', $Profile, '--locked', '-p', 'darner')
 if ($TargetDir) { $build += @('--target-dir', $TargetDir) }
-$exe = Join-Path $(if ($TargetDir) { $TargetDir } else { Join-Path $root 'target' }) 'release\darner.exe'
+$exe = Join-Path $(if ($TargetDir) { $TargetDir } else { Join-Path $root 'target' }) "$Profile\darner.exe"
 $flagsBefore = $env:RUSTFLAGS
 Push-Location $root
 try {
@@ -48,8 +50,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "the instrumented build failed ($LASTEXITCODE)" }
         # (The build's own tools were instrumented too and wrote profiles of themselves.)
         Get-ChildItem $Data -Filter '*.profraw' | Remove-Item -Force
-        "instrumented: $exe"
-        'now run it (play-nvidia.ps1 -Build release) with DARNER_EXIT_AFTER_WORLD_S=<seconds> set, then: .\scripts\pgo.ps1 use'
+        "instrumented ($Profile): $exe"
+        "now run it (play-nvidia.ps1 -Build $Profile) with DARNER_EXIT_AFTER_WORLD_S=<seconds> set, then: .\scripts\pgo.ps1 use -Profile $Profile"
     }
     else {
         $raw = @(Get-ChildItem $Data -Filter '*.profraw')
@@ -74,7 +76,21 @@ try {
         $env:RUSTFLAGS = "-Cprofile-use=$merged"
         & cargo @build
         if ($LASTEXITCODE -ne 0) { throw "the build with the profile failed ($LASTEXITCODE)" }
-        "built with the profile: $exe"
+        "built with the profile ($Profile): $exe"
+        if ($Bolt) {
+            $boltExe = Get-Command llvm-bolt -ErrorAction SilentlyContinue
+            $fdata = Join-Path $Data 'darner.fdata'
+            if ($boltExe -and (Test-Path $fdata)) {
+                $boltOut = "$exe.bolt.exe"
+                & $boltExe.Source $exe -o $boltOut -data=$fdata -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions -split-all-cold -dyno-stats
+                if ($LASTEXITCODE -ne 0) { throw "llvm-bolt post-link pass failed ($LASTEXITCODE)" }
+                Move-Item -Force $boltOut $exe
+                "post-link optimized with llvm-bolt: $exe"
+            }
+            else {
+                "skipping -Bolt: requires llvm-bolt on PATH and profile data at $fdata"
+            }
+        }
     }
 }
 finally {

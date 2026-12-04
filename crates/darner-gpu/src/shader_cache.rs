@@ -32,6 +32,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// change made: 77,082 entries, 2.7 GB).
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
+    crate::autotune::use_cache_dir(dir.clone());
+    #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
@@ -563,7 +565,7 @@ fn ray_queries_len(q: &darner_shader::emit::RayQueries) -> usize {
     if *q == darner_shader::emit::RayQueries::default() {
         return 0;
     }
-    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
+    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len) + if q.nvapi_ser { 4 } else { 0 }
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -637,6 +639,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
         let why = q.why.as_deref().unwrap_or("");
         word(&mut out, why.len() as u32);
         out.extend(why.as_bytes());
+        if q.nvapi_ser {
+            word(&mut out, 1);
+        }
     }
     out
 }
@@ -729,6 +734,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         if !why.is_empty() {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
+        if !r.0.is_empty() {
+            ray_queries.nvapi_ser = r.word()? != 0;
+        }
     }
     r.0.is_empty().then_some(HostShader {
         stage,
@@ -789,6 +797,7 @@ mod tests {
             found: [3, 1],
             lifted: [2, 0],
             why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+            nvapi_ser: true,
         };
         let bytes = encode(&lifted);
         assert_eq!(bytes.len(), encoded_len(&lifted));

@@ -1361,3 +1361,111 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn native_fp16_lowering_sets_sfi0_and_skips_legacy_converts() {
+    use super::super::TEST_SHADER_FP16;
+
+    // v_add_f16 v0, v1, v2 (VOP2 0x32 -> vdst=0, src0=v1(257), src1=v2)
+    // Encoding: (0x32 << 25) | (0 << 17) | (2 << 9) | 257 = 0x6400_0501
+    // v_pk_add_f16 v0, 0x3118, v1: [0xcc0f_4000, 0x1a02_02f8]
+    let fp16_cases: &[&[u32]] = &[&[0x6400_0501], &[0xcc0f_4000, 0x1a02_02f8]];
+    let sfi0_features = |dxil: &[u8]| {
+        let c = crate::dxbc::Container::parse(dxil).expect("valid dxbc");
+        let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0 part");
+        u64::from_le_bytes(sfi0.data[..8].try_into().expect("8-byte flags"))
+    };
+
+    for words in fp16_cases {
+        let off = {
+            let old = TEST_SHADER_FP16.replace(Some(false));
+            let res = lower_valu(words).expect("fp16 fallback");
+            TEST_SHADER_FP16.set(old);
+            res
+        };
+        assert_eq!(
+            sfi0_features(&off.dxil) & 0x80_0000,
+            0,
+            "SFI0 NATIVE_LOW_PRECISION must stay off by default"
+        );
+
+        let on = {
+            let old = TEST_SHADER_FP16.replace(Some(true));
+            let res = lower_valu(words).expect("native fp16");
+            TEST_SHADER_FP16.set(old);
+            res
+        };
+        assert_ne!(
+            sfi0_features(&on.dxil) & 0x80_0000,
+            0,
+            "DARNER_SHADER_FP16=1 must declare NATIVE_LOW_PRECISION (0x80_0000) in SFI0"
+        );
+        assert_ne!(off.dxil, on.dxil, "native FP16 lowering must alter generated DXIL");
+    }
+}
+
+#[test]
+fn zero_dirty_marks_elides_readonly_slot_marks() {
+    use super::super::TEST_ZERO_DIRTY_MARKS;
+    use super::Lower;
+    use crate::resource::{Address, RootType, Source};
+
+    let (layout, used) = texture_tables();
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+    l.scalar.insert(
+        (0, 0),
+        Address {
+            param: 0,
+            offset: 0,
+            dynamic: None,
+            dynamic2: None,
+        },
+    );
+    let ro_src = Source::Loaded {
+        load: (0, 0),
+        first: 0,
+    };
+    let idx = l.s.m.i32(3);
+
+    let old = TEST_ZERO_DIRTY_MARKS.replace(Some(true));
+    let _h = l.heap_handle_noted(&ro_src, idx, false, false, (2, 0), false, None);
+    TEST_ZERO_DIRTY_MARKS.set(old);
+
+    assert_eq!(l.slot_ownership.eliminated_marks, 1);
+    assert!(
+        l.heap_indices.is_empty(),
+        "readonly table SRV handle must not schedule runtime SLOT_SAMPLED mark"
+    );
+    let _ = RootType::Table;
+}
+

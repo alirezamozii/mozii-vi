@@ -32,6 +32,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// The switch.
 pub(crate) const SWITCH: &str = "DARNER_MIP_BIAS";
+/// Optional anisotropic filtering promotion (`DARNER_ANISOTROPY=16`).
+const ANISO_SWITCH: &str = "DARNER_ANISOTROPY";
 
 /// Samplers seen after which the summary is logged (or [`SUMMARY_AFTER`]).
 const SUMMARY_SAMPLERS: u64 = 256;
@@ -167,6 +169,43 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
     (desc, verdict)
 }
 
+/// Parses `DARNER_ANISOTROPY` (`2..=16`, or `0` when unset/off).
+pub(crate) fn parse_anisotropy(value: &str) -> u32 {
+    match value.trim().parse::<u32>() {
+        Ok(v) if (2..=16).contains(&v) => v,
+        _ => 0,
+    }
+}
+
+fn anisotropy() -> u32 {
+    static EXPLICIT: OnceLock<Option<u32>> = OnceLock::new();
+    match *EXPLICIT.get_or_init(|| std::env::var(ANISO_SWITCH).ok().map(|v| parse_anisotropy(&v))) {
+        Some(v) => v,
+        None => crate::autotune::auto_anisotropy(),
+    }
+}
+
+/// Promotes anisotropic or full-mip trilinear world samplers to `max_aniso`
+/// (`2..=16`), leaving comparison, min/max reduction, flat-LOD, and point
+/// samplers untouched.
+pub(crate) fn apply_anisotropy(mut desc: D3D12_SAMPLER_DESC, max_aniso: u32) -> D3D12_SAMPLER_DESC {
+    if !(2..=16).contains(&max_aniso) {
+        return desc;
+    }
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    if reduction != 0 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER || desc.MinLOD >= desc.MaxLOD {
+        return desc;
+    }
+    let is_aniso = filter & 0x40 != 0;
+    let is_trilinear_world = filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 && desc.MinLOD == 0.0 && desc.MaxLOD > 1.0;
+    if is_aniso || is_trilinear_world {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(max_aniso).clamp(1, 16);
+    }
+    desc
+}
+
 /// Bucket edges of the title's own biases (upper bounds, the last open).
 const EDGES: [f32; 6] = [-1.0, -0.5, -0.01, 0.01, 0.5, 1.0];
 const LABELS: [&str; 7] = ["<-1", "-1..-0.5", "-0.5..0", "0", "0..0.5", "0.5..1", ">1"];
@@ -220,6 +259,7 @@ fn stats() -> &'static Mutex<Stats> {
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one atomic load.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = apply_anisotropy(desc, anisotropy());
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -359,5 +399,32 @@ mod tests {
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
         assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
         assert!(s.summary().contains("7 samplers"));
+    }
+
+    #[test]
+    fn anisotropy_upgrade_promotes_surface_samplers_and_keeps_special_ones() {
+        assert_eq!(parse_anisotropy(""), 0);
+        assert_eq!(parse_anisotropy("1"), 0);
+        assert_eq!(parse_anisotropy("16"), 16);
+        assert_eq!(parse_anisotropy("32"), 0);
+        // Trilinear full-mip sampler promoted to 16x anisotropic.
+        let tri = desc(|_| {});
+        let up = apply_anisotropy(tri, 16);
+        assert_eq!(up.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(up.MaxAnisotropy, 16);
+        // Existing 4x anisotropic sampler promoted to 16x.
+        let aniso4 = desc(|w| (w[1], w[2], w[13]) = (3, 3, 4));
+        let up4 = apply_anisotropy(aniso4, 16);
+        assert_eq!(up4.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(up4.MaxAnisotropy, 16);
+        // Comparison, reduction, flat-LOD, and point samplers are kept as-is.
+        for special in [
+            desc(|w| w[16] = 4),
+            desc(|w| w[5] = 1),
+            desc(|w| w[3] = 0),
+            desc(|w| (w[1], w[2]) = (0, 0)),
+        ] {
+            assert_eq!(format!("{:?}", apply_anisotropy(special, 16)), format!("{special:?}"));
+        }
     }
 }

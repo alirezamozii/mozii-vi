@@ -191,6 +191,11 @@ pub(crate) struct Shadow {
     taken_over: std::sync::atomic::AtomicBool,
     /// A window's reads, made at its first read (`crate::winreads`, `DARNER_WINDOW_READS=1`).
     reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
+    /// (`DARNER_UMA_TIERS=1`): current [`UmaTier`] classification stored atomically.
+    tier: AtomicU8,
+    /// (`DARNER_TIER_A_DECOMMIT=1`): whether `card.staging` private pages were
+    /// `MEM_DECOMMIT`ed after fence completion for a confirmed immutable buffer.
+    decommitted_tier_a: std::sync::atomic::AtomicBool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -211,7 +216,65 @@ enum CardCpu {
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DECOMMITTED_TIER_A_BYTES: AtomicU64 = AtomicU64::new(0);
 static CPU_MIRROR_FILES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// (`DARNER_UMA_TIERS=1`): classifies each shadow buffer range into four
+/// host/GPU residency tiers so immutable assets, GPU-private UAV scratch,
+/// write-combined upload rings, and CPU<->GPU shared ranges each take the
+/// minimum memory and synchronization path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UmaTier {
+    TierAImmutable = 0,
+    TierBGpuPrivate = 1,
+    TierCDynamicRebar = 2,
+    TierDBidirectional = 3,
+}
+
+impl UmaTier {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::TierAImmutable,
+            1 => Self::TierBGpuPrivate,
+            2 => Self::TierCDynamicRebar,
+            _ => Self::TierDBidirectional,
+        }
+    }
+}
+
+pub(crate) fn uma_tiers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_UMA_TIERS"))
+}
+
+pub(crate) fn tier_a_decommit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_TIER_A_DECOMMIT"))
+}
+
+pub(crate) fn async_readback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_ASYNC_READBACK"))
+}
+
+pub(crate) const fn classify_tier(
+    is_wc: bool,
+    written_by_gpu: bool,
+    allow_uav: bool,
+    read_by_cpu: bool,
+    uploaded: bool,
+) -> UmaTier {
+    if is_wc && !written_by_gpu {
+        UmaTier::TierCDynamicRebar
+    } else if allow_uav && !read_by_cpu {
+        UmaTier::TierBGpuPrivate
+    } else if uploaded && !written_by_gpu && !allow_uav && !read_by_cpu {
+        UmaTier::TierAImmutable
+    } else {
+        UmaTier::TierDBidirectional
+    }
+}
 
 pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
     if !folder.is_absolute() {
@@ -350,6 +413,57 @@ impl CardCpu {
             }
             Self::Shared(_) | Self::Lazy { .. } => {}
         }
+    }
+
+    /// (`DARNER_TIER_A_DECOMMIT=1`): releases committed physical RAM pages of a
+    /// `CardCpu::Private` staging mirror with `VirtualFree(MEM_DECOMMIT)` once the
+    /// initial GPU upload fence has retired and the range is classified Tier A immutable.
+    fn decommit(&self, decommitted: &std::sync::atomic::AtomicBool) -> u64 {
+        let Self::Private { address, size } = self else {
+            return 0;
+        };
+        let Ok(bytes) = usize::try_from(*size) else {
+            return 0;
+        };
+        if bytes == 0 || decommitted.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        use crate::memcalls::sys::VirtualFree;
+        const MEM_DECOMMIT: u32 = 0x4000;
+        // SAFETY: `address..address + bytes` is a live `MEM_RESERVE | MEM_COMMIT` range owned exclusively by this `CardCpu::Private`.
+        let ok = unsafe { VirtualFree(*address as *mut _, bytes, MEM_DECOMMIT) } != 0;
+        if ok {
+            DECOMMITTED_TIER_A_BYTES.fetch_add(*size, Ordering::Relaxed);
+            *size
+        } else {
+            decommitted.store(false, Ordering::Release);
+            0
+        }
+    }
+
+    /// Re-commits previously decommitted `CardCpu::Private` pages cleanly before any
+    /// later write touches `data`, preventing access violations on demotion.
+    fn recommit(&self, decommitted: &std::sync::atomic::AtomicBool) -> bool {
+        if !decommitted.load(Ordering::Acquire) {
+            return true;
+        }
+        let Self::Private { address, size } = self else {
+            decommitted.store(false, Ordering::Release);
+            return true;
+        };
+        let Ok(bytes) = usize::try_from(*size) else {
+            return false;
+        };
+        use crate::memcalls::sys::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: `address..address + bytes` remains reserved inside this `CardCpu::Private` allocation.
+        let ptr = unsafe { VirtualAlloc(*address as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) };
+        if ptr.is_null() {
+            return false;
+        }
+        if decommitted.swap(false, Ordering::AcqRel) {
+            DECOMMITTED_TIER_A_BYTES.fetch_sub(*size, Ordering::Relaxed);
+        }
+        true
     }
 }
 
@@ -2500,6 +2614,9 @@ pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(us
     for weak in copies {
         let Some(shadow) = weak.upgrade() else { continue };
         let Some(card) = &shadow.card else { continue };
+        if shadow.decommitted_tier_a.load(Ordering::Acquire) {
+            continue;
+        }
         let range = match &card.staging {
             CardCpu::Private { address, size } => (*address, *size as usize),
             CardCpu::File { _storage, size } => (_storage.address(), *size as usize),
@@ -7088,6 +7205,11 @@ impl Drop for Shadow {
             if *card.nomirror.off.get_mut() {
                 NO_MIRROR_NOW.fetch_sub(card.staging.droppable().unwrap_or(0), Ordering::Relaxed);
             }
+            if *self.decommitted_tier_a.get_mut() {
+                if let CardCpu::Private { size, .. } = card.staging {
+                    DECOMMITTED_TIER_A_BYTES.fetch_sub(size, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -8334,7 +8456,77 @@ impl Shadow {
             before_me: Mutex::default(),
             taken_over: Default::default(),
             reads: Default::default(),
+            tier: AtomicU8::new(UmaTier::TierDBidirectional as u8),
+            decommitted_tier_a: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn uma_tier(&self) -> UmaTier {
+        UmaTier::from_u8(self.tier.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_uma_tier(&self, tier: UmaTier) {
+        if tier != UmaTier::TierAImmutable && self.decommitted_tier_a.load(Ordering::Acquire) {
+            if let Some(card) = &self.card {
+                let _ = card.staging.recommit(&self.decommitted_tier_a);
+            }
+        }
+        self.tier.store(tier as u8, Ordering::Release);
+    }
+
+    pub(crate) fn should_skip_host_mirror(&self) -> bool {
+        uma_tiers_on() && self.uma_tier() == UmaTier::TierBGpuPrivate
+    }
+
+    pub(crate) fn should_skip_dirty_scan(&self) -> bool {
+        uma_tiers_on() && self.uma_tier() == UmaTier::TierBGpuPrivate
+    }
+
+    /// (`DARNER_TIER_A_DECOMMIT=1`): after the upload fence completes, releases
+    /// Tier-A private CPU staging pages back to the OS (`MEM_DECOMMIT`).
+    pub(crate) fn decommit_tier_a_after_fence(&self) -> u64 {
+        if !uma_tiers_on() || !tier_a_decommit_on() || self.uma_tier() != UmaTier::TierAImmutable {
+            return 0;
+        }
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if self.has_pending.load(Ordering::Acquire) || card.touched.load(Ordering::Acquire) {
+            return 0;
+        }
+        card.staging.decommit(&self.decommitted_tier_a)
+    }
+
+    /// Ensures any Tier-A decommitted staging mirror is re-committed before a
+    /// fallback write/demotion touches CPU mirror memory.
+    pub(crate) fn ensure_tier_a_committed(&self) -> bool {
+        if !self.decommitted_tier_a.load(Ordering::Acquire) {
+            return true;
+        }
+        match &self.card {
+            Some(card) => card.staging.recommit(&self.decommitted_tier_a),
+            None => true,
+        }
+    }
+
+    /// Coalesces Tier-D dirty 4 KiB parts into batched upload intervals using
+    /// [`crate::watch::coalesce_dirty_runs`] clamped to this copy's `[start, start + len)`.
+    pub(crate) fn coalesced_dirty_upload_runs(
+        &self,
+        pages: &[(usize, u64)],
+        parts: &[u16],
+        max_gap_bytes: usize,
+    ) -> Vec<(usize, usize)> {
+        let raw = crate::watch::coalesce_dirty_runs(pages, parts, max_gap_bytes);
+        let lo = self.start as usize;
+        let hi = lo.saturating_add(self.len as usize);
+        raw.into_iter()
+            .filter_map(|(a, b)| {
+                let s = a.max(lo);
+                let e = b.min(hi);
+                (s < e).then_some((s, e))
+            })
+            .collect()
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -9707,10 +9899,16 @@ impl Shadow {
     /// [`Shadow::ranged_lockfree`] as the two slots of `ranged` say it and
     /// as the memo's slot of the range says it.
     fn ranged_lockfree_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        let mut spins = 0u32;
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
-                std::hint::spin_loop();
+                spins += 1;
+                if spins <= 32 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             let found = self.ranged_parts(from, to);
@@ -10029,12 +10227,32 @@ impl Shadow {
         }
         let mut bytes = if runs.is_empty() {
             0
+        } else if self.should_skip_dirty_scan() {
+            // Tier-B GPU-private range: skip CPU dirty uploads once classified GPU-private.
+            0
         } else {
+            if self.decommitted_tier_a.load(Ordering::Acquire) {
+                self.set_uma_tier(UmaTier::TierDBidirectional);
+            }
             let runs = if again_at.is_empty() {
                 runs
             } else {
                 let parts = crate::watch::parts_written(&again_at);
-                by_parts(runs, &again_at, &parts)
+                let mut parted = by_parts(runs, &again_at, &parts);
+                if !keep && uma_tiers_on() && self.uma_tier() == UmaTier::TierDBidirectional && parted.len() > 1 {
+                    let mut merged: Vec<(usize, usize, bool)> = Vec::with_capacity(parted.len());
+                    for (a, b, known) in parted.drain(..) {
+                        match merged.last_mut() {
+                            Some((_, prev_end, true)) if known && a <= prev_end.saturating_add(KERNEL_PAGE) => {
+                                *prev_end = (*prev_end).max(b);
+                            }
+                            _ => merged.push((a, b, known)),
+                        }
+                    }
+                    merged
+                } else {
+                    parted
+                }
             };
             self.take_all(runs)
         };
@@ -15188,5 +15406,153 @@ mod hot_window_tests {
         assert_eq!(top.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0x4000, 0x2000]);
         let (_, one) = hot_table(&rows, 1);
         assert_eq!(one.len(), 1);
+    }
+}
+
+/// (`DARNER_ASYNC_READBACK=1`): 2-frame double-buffered async readback ring
+/// avoiding CPU `WaitForSingleObject` stalls for non-blocking query/mirror reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadbackSlot {
+    pub(crate) frame: u64,
+    pub(crate) fence_value: u64,
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+    pub(crate) pending: bool,
+    pub(crate) ready: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AsyncReadbackRing {
+    slots: [ReadbackSlot; 2],
+    cursor: usize,
+}
+
+impl AsyncReadbackRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [ReadbackSlot {
+                frame: 0,
+                fence_value: 0,
+                offset: 0,
+                bytes: 0,
+                pending: false,
+                ready: false,
+            }; 2],
+            cursor: 0,
+        }
+    }
+
+    pub(crate) fn begin_frame_readback(&mut self, frame: u64, fence_value: u64, offset: u64, bytes: u64) -> usize {
+        let idx = self.cursor & 1;
+        self.slots[idx] = ReadbackSlot {
+            frame,
+            fence_value,
+            offset,
+            bytes,
+            pending: true,
+            ready: false,
+        };
+        self.cursor = self.cursor.wrapping_add(1);
+        idx
+    }
+
+    /// Returns metadata for the oldest retired slot whose fence has completed
+    /// (typically frame N-2), without blocking if still in flight.
+    pub(crate) fn poll_completed_n_minus_2(&mut self, completed_fence: u64) -> Option<ReadbackSlot> {
+        let older_idx = self.cursor & 1;
+        let candidates = [older_idx, older_idx ^ 1];
+        for idx in candidates {
+            let slot = &mut self.slots[idx];
+            if slot.pending && slot.fence_value <= completed_fence {
+                slot.pending = false;
+                slot.ready = true;
+                return Some(*slot);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn mark_retired(&mut self, frame: u64) {
+        for slot in &mut self.slots {
+            if slot.frame == frame {
+                slot.pending = false;
+                slot.ready = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod uma_tier_tests {
+    use super::*;
+
+    #[test]
+    fn uma_tier_classification_assigns_expected_tiers() {
+        assert_eq!(classify_tier(true, false, false, false, true), UmaTier::TierCDynamicRebar);
+        assert_eq!(classify_tier(false, true, true, false, false), UmaTier::TierBGpuPrivate);
+        assert_eq!(classify_tier(false, false, false, false, true), UmaTier::TierAImmutable);
+        assert_eq!(classify_tier(false, true, false, true, true), UmaTier::TierDBidirectional);
+        assert_eq!(classify_tier(false, false, false, true, true), UmaTier::TierDBidirectional);
+    }
+
+    #[test]
+    fn async_readback_ring_retires_n_minus_2_without_stalling() {
+        let mut ring = AsyncReadbackRing::new();
+        ring.begin_frame_readback(10, 100, 0x1000, 4096);
+        ring.begin_frame_readback(11, 101, 0x2000, 8192);
+        // Neither fence finished yet: must return None cleanly (zero CPU stall).
+        assert_eq!(ring.poll_completed_n_minus_2(99), None);
+        // Fence 100 completed -> returns Frame 10 slot before touching Frame 11.
+        let got = ring.poll_completed_n_minus_2(100).expect("frame 10 completed");
+        assert_eq!((got.frame, got.offset, got.bytes), (10, 0x1000, 4096));
+        // Frame 11 not ready at fence 100 -> None.
+        assert_eq!(ring.poll_completed_n_minus_2(100), None);
+        // Once fence 101 finishes -> returns Frame 11.
+        let got2 = ring.poll_completed_n_minus_2(101).expect("frame 11 completed");
+        assert_eq!((got2.frame, got2.offset, got2.bytes), (11, 0x2000, 8192));
+        ring.mark_retired(11);
+        assert_eq!(ring.poll_completed_n_minus_2(999), None);
+    }
+
+    #[test]
+    fn coalesced_dirty_upload_runs_respects_page_and_gap_coalescing() {
+        let pages = [(10usize, 1u64), (11usize, 1u64)];
+        let parts = [1u16 << 15, 1u16 << 0];
+        let merged = crate::watch::coalesce_dirty_runs(&pages, &parts, 0);
+        assert_eq!(merged, vec![(10 * super::PAGE + 15 * 4096, 11 * super::PAGE + 4096)]);
+    }
+
+    #[test]
+    fn tier_a_decommit_and_recommit_updates_accounting() {
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const SIZE: usize = 64 * 1024;
+        // SAFETY: standalone private virtual allocation freed before return.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let cpu = super::CardCpu::Private { address: ptr as usize, size: SIZE as u64 };
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let before = super::DECOMMITTED_TIER_A_BYTES.load(Ordering::Relaxed);
+        let freed = cpu.decommit(&flag);
+        assert_eq!(freed, SIZE as u64);
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(super::DECOMMITTED_TIER_A_BYTES.load(Ordering::Relaxed), before + SIZE as u64);
+        assert!(cpu.recommit(&flag));
+        assert!(!flag.load(Ordering::Acquire));
+        assert_eq!(super::DECOMMITTED_TIER_A_BYTES.load(Ordering::Relaxed), before);
+        // SAFETY: `ptr` was allocated above via `VirtualAlloc`.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn tier_b_skips_host_mirror_and_dirty_scan_when_enabled() {
+        let mut backing = vec![0u8; 4096];
+        let shadow = Shadow::unbacked(0x1000_0000, backing.as_mut_ptr(), 4096, false);
+        shadow.set_uma_tier(UmaTier::TierBGpuPrivate);
+        assert_eq!(shadow.uma_tier(), UmaTier::TierBGpuPrivate);
+        // Demotion from TierA clears decommit flag cleanly even without Card.
+        shadow.set_uma_tier(UmaTier::TierAImmutable);
+        assert!(shadow.ensure_tier_a_committed());
+        assert_eq!(shadow.should_skip_dirty_scan(), uma_tiers_on());
+        assert_eq!(shadow.should_skip_host_mirror(), uma_tiers_on());
     }
 }

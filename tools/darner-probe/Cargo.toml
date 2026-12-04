@@ -1,0 +1,11 @@
+# Standalone offline probe tool — intentionally excluded from the root workspace
+# so root `Cargo.lock` (hashed into `DARNER_TRANSLATOR`) never churns.
+# Zero external dependencies: builds and tests completely offline with `std` only.
+[package]
+name = "darner-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace]

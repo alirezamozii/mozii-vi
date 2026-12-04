@@ -1,18 +1,15 @@
-//! (A module of `watch.rs`.) A lock over ranges of addresses: readers of a range share it, and the one
-//! writer at a time (`DARNER_RANGE_LOCK`, [`crate::watch`]) holds the
-//! ranges it changes alone. A reader waits only for a writer whose ranges
-//! meet its own, and a writer only for readers whose range meets one of its
-//! ranges.
+//! Sharded interval range lock (`DARNER_RANGE_LOCK`, [`crate::watch`]).
 //!
-//! Writers come one at a time: the runtime's changes of mapping are made
-//! one after the other anyway (`xmem.rs` holds its own lock across each), and
-//! what the watch does around a change (the count of changes, the blocks
-//! put aside while one is under way) knows of one change at a time.
+//! Replaces the single global `Mutex<State>` bottleneck with 64 cache-line-aligned
+//! 64 KiB page-bucket shards plus a lock-free atomic fast path (`ACTIVE_WRITE_SHARDS`
+//! + per-shard `AtomicU32` reader counters) for uncontended single-shard reads.
 //!
-//! A writer that waits is in the way of readers that meet it, as the global
-//! lock's waiting writer was: a reader that keeps coming back to the same
-//! texture cannot hold a change of its pages off for ever.
+//! Readers of disjoint address ranges operate completely in parallel across
+//! independent shards with zero shared-mutex contention, while writers acquire
+//! `writer` (preserving single-writer serialization), broadcast `ACTIVE_WRITE_SHARDS`,
+//! and wait only on shards whose ranges actually overlap the write set.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// `[start, end)`.
@@ -21,32 +18,95 @@ pub(crate) type Range = (usize, usize);
 /// The whole address space: what a reader or writer that names no range holds.
 pub(crate) const ALL: Range = (0, usize::MAX);
 
-pub(crate) struct RangeLock {
-    state: Mutex<State>,
-    /// A reader went, or the writer went.
+const SHARDS: usize = 64;
+const BUCKET_SHIFT: u32 = 16; // 64 KiB page buckets
+
+#[repr(align(64))]
+struct CachePaddedAtomicU32(AtomicU32);
+
+impl CachePaddedAtomicU32 {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+}
+
+#[repr(align(64))]
+struct Shard {
+    state: Mutex<ShardState>,
     changed: Condvar,
-    /// Held by the one writer.
+}
+
+impl Shard {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ShardState { writing: Vec::new(), reading: Vec::new() }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ShardState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct ShardState {
+    /// Sorted, disjoint ranges active in this shard during a write (empty when idle).
+    writing: Vec<Range>,
+    /// Slow-path / multi-shard readers currently holding ranges overlapping this shard.
+    reading: Vec<(Range, u64)>,
+}
+
+pub(crate) struct RangeLock {
+    shards: [Shard; SHARDS],
+    /// Bitmask of shards currently claimed by the single active writer.
+    active_write_shards: AtomicU64,
+    /// Per-shard fast-path reader counts (lock-free when uncontended single-shard).
+    fast_readers: [CachePaddedAtomicU32; SHARDS],
+    next_ticket: AtomicU64,
+    /// Held by the one active writer.
     writer: Mutex<()>,
 }
 
-struct State {
-    /// The writer's ranges, sorted and apart, from when it asks to when it
-    /// is done; empty when there is none.
-    writing: Vec<Range>,
-    /// Ranges held by readers, with their tickets.
-    reading: Vec<(Range, u64)>,
-    next: u64,
-}
-
+#[inline]
 fn meets(a: Range, b: Range) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
+#[inline]
 fn meets_any(ranges: &[Range], r: Range) -> bool {
-    // `writing` is joined: its starts and ends are both increasing. Skip
-    // every range ending before this read, then only the next can meet it.
     let i = ranges.partition_point(|w| w.1 <= r.0);
     ranges.get(i).is_some_and(|&w| meets(w, r))
+}
+
+/// Computes the 64-bit shard mask covered by half-open byte/page range `[r.0, r.1)`.
+#[inline]
+fn shard_mask(r: Range) -> u64 {
+    if r.1 <= r.0 {
+        return 1u64 << ((r.0 >> BUCKET_SHIFT) & (SHARDS - 1));
+    }
+    let first_bucket = r.0 >> BUCKET_SHIFT;
+    let last_bucket = (r.1 - 1) >> BUCKET_SHIFT;
+    let span = last_bucket.saturating_sub(first_bucket);
+    if span >= SHARDS - 1 {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for b in first_bucket..=last_bucket {
+        mask |= 1u64 << (b & (SHARDS - 1));
+    }
+    mask
+}
+
+/// Computes the union shard mask across all disjoint write ranges.
+fn write_shard_mask(ranges: &[Range]) -> u64 {
+    let mut mask = 0u64;
+    for &r in ranges {
+        mask |= shard_mask(r);
+        if mask == u64::MAX {
+            break;
+        }
+    }
+    mask
 }
 
 /// Sorted, empty ones dropped, those that touch or meet joined.
@@ -71,42 +131,134 @@ pub(crate) fn range(at: usize, len: usize) -> Range {
 impl RangeLock {
     pub(crate) const fn new() -> Self {
         RangeLock {
-            state: Mutex::new(State { writing: Vec::new(), reading: Vec::new(), next: 0 }),
-            changed: Condvar::new(),
+            shards: [const { Shard::new() }; SHARDS],
+            active_write_shards: AtomicU64::new(0),
+            fast_readers: [const { CachePaddedAtomicU32::new() }; SHARDS],
+            next_ticket: AtomicU64::new(1),
             writer: Mutex::new(()),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline]
+    fn try_fast_read(&self, r: Range) -> Option<RangeRead<'_>> {
+        let mask = shard_mask(r);
+        if mask.count_ones() != 1 {
+            return None;
+        }
+        let shard = mask.trailing_zeros() as usize;
+        if self.active_write_shards.load(Ordering::Acquire) & mask != 0 {
+            return None;
+        }
+        self.fast_readers[shard].0.fetch_add(1, Ordering::SeqCst);
+        if self.active_write_shards.load(Ordering::SeqCst) & mask == 0 {
+            return Some(RangeRead {
+                lock: self,
+                ticket: 0,
+                mask,
+                fast_shard: shard as u8,
+            });
+        }
+        // Writer claimed this shard concurrently; roll back cleanly and notify if waiting.
+        if self.fast_readers[shard].0.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.active_write_shards.load(Ordering::SeqCst) & mask != 0
+        {
+            let _g = self.shards[shard].lock();
+            self.shards[shard].changed.notify_all();
+        }
+        None
     }
 
     /// Shares `r` (not empty: an empty range is taken as one byte), waiting
     /// while the writer's ranges meet it.
     pub(crate) fn read(&self, r: Range) -> RangeRead<'_> {
         let r = (r.0, r.1.max(r.0.saturating_add(1)));
-        let mut s = self.state();
-        while meets_any(&s.writing, r) {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        if let Some(fast) = self.try_fast_read(r) {
+            return fast;
         }
-        self.enter(s, r)
+        let mask = shard_mask(r);
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let mut blocked_shard = None;
+            let mut entered_mask = 0u64;
+            let mut remaining = mask;
+            while remaining != 0 {
+                let shard_idx = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let shard = &self.shards[shard_idx];
+                let mut g = shard.lock();
+                if meets_any(&g.writing, r) {
+                    blocked_shard = Some(shard_idx);
+                    // Wait on this blocking shard after releasing earlier entered shards.
+                    drop(g);
+                    break;
+                }
+                g.reading.push((r, ticket));
+                entered_mask |= 1u64 << shard_idx;
+            }
+            let Some(blk) = blocked_shard else {
+                return RangeRead {
+                    lock: self,
+                    ticket,
+                    mask,
+                    fast_shard: u8::MAX,
+                };
+            };
+            // Roll back any already-entered shards in ascending order before blocking.
+            self.remove_ticket_from_mask(entered_mask, ticket, false);
+            let mut g = self.shards[blk].lock();
+            while meets_any(&g.writing, r) {
+                g = self.shards[blk].changed.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 
     /// [`read`](Self::read) if it needs no waiting.
     pub(crate) fn try_read(&self, r: Range) -> Option<RangeRead<'_>> {
         let r = (r.0, r.1.max(r.0.saturating_add(1)));
-        let s = self.state();
-        if meets_any(&s.writing, r) {
-            return None;
+        if let Some(fast) = self.try_fast_read(r) {
+            return Some(fast);
         }
-        Some(self.enter(s, r))
+        let mask = shard_mask(r);
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let mut entered_mask = 0u64;
+        let mut remaining = mask;
+        while remaining != 0 {
+            let shard_idx = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let mut g = self.shards[shard_idx].lock();
+            if meets_any(&g.writing, r) {
+                drop(g);
+                self.remove_ticket_from_mask(entered_mask, ticket, false);
+                return None;
+            }
+            g.reading.push((r, ticket));
+            entered_mask |= 1u64 << shard_idx;
+        }
+        Some(RangeRead {
+            lock: self,
+            ticket,
+            mask,
+            fast_shard: u8::MAX,
+        })
     }
 
-    fn enter(&self, mut s: MutexGuard<'_, State>, r: Range) -> RangeRead<'_> {
-        let ticket = s.next;
-        s.next += 1;
-        s.reading.push((r, ticket));
-        RangeRead { lock: self, ticket }
+    fn remove_ticket_from_mask(&self, mut mask: u64, ticket: u64, notify: bool) {
+        while mask != 0 {
+            let shard_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let shard = &self.shards[shard_idx];
+            let mut g = shard.lock();
+            let wake = if let Some(i) = g.reading.iter().position(|&(_, t)| t == ticket) {
+                let (r, _) = g.reading.swap_remove(i);
+                notify && meets_any(&g.writing, r)
+            } else {
+                false
+            };
+            drop(g);
+            if wake {
+                shard.changed.notify_all();
+            }
+        }
     }
 
     /// Holds `ranges` alone: waits for the writer before, then, with new
@@ -114,56 +266,92 @@ impl RangeLock {
     pub(crate) fn write(&self, ranges: &[Range]) -> RangeWrite<'_> {
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let ranges = joined(ranges);
-        let mut s = self.state();
-        debug_assert!(s.writing.is_empty());
-        s.writing = ranges;
-        while s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r)) {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        let write_mask = if ranges.is_empty() { 0 } else { write_shard_mask(&ranges) };
+        if write_mask != 0 {
+            self.active_write_shards.store(write_mask, Ordering::SeqCst);
+            let mut m = write_mask;
+            while m != 0 {
+                let shard_idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let shard = &self.shards[shard_idx];
+                let mut g = shard.lock();
+                debug_assert!(g.writing.is_empty());
+                g.writing = ranges.clone();
+                while g.reading.iter().any(|&(r, _)| meets_any(&g.writing, r))
+                    || self.fast_readers[shard_idx].0.load(Ordering::SeqCst) > 0
+                {
+                    g = shard.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
-        drop(s);
-        RangeWrite { lock: self, _writer: writer }
+        RangeWrite {
+            lock: self,
+            write_mask,
+            _writer: writer,
+        }
     }
 
     /// Readers holding a range now (for tests and counts).
     #[cfg(test)]
     fn readers(&self) -> usize {
-        self.state().reading.len()
+        let mut fast = 0usize;
+        let mut tickets = std::collections::HashSet::new();
+        for i in 0..SHARDS {
+            fast += self.fast_readers[i].0.load(Ordering::Relaxed) as usize;
+            let g = self.shards[i].lock();
+            for &(_, t) in &g.reading {
+                tickets.insert(t);
+            }
+        }
+        fast + tickets.len()
     }
 }
 
 pub(crate) struct RangeRead<'a> {
     lock: &'a RangeLock,
     ticket: u64,
+    mask: u64,
+    fast_shard: u8,
 }
 
 impl Drop for RangeRead<'_> {
     fn drop(&mut self) {
-        let mut s = self.lock.state();
-        // Only a writer waits for readers. An unrelated reader cannot make
-        // that writer's predicate true, so don't wake it (or the readers
-        // waiting behind it) for traffic outside its ranges.
-        let wake = if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
-            let (r, _) = s.reading.swap_remove(i);
-            meets_any(&s.writing, r)
-        } else {
-            false
-        };
-        drop(s);
-        if wake {
-            self.lock.changed.notify_all();
+        if (self.fast_shard as usize) < SHARDS {
+            let shard_idx = self.fast_shard as usize;
+            let prev = self.lock.fast_readers[shard_idx].0.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 && (self.lock.active_write_shards.load(Ordering::SeqCst) & (1u64 << shard_idx)) != 0 {
+                let _g = self.lock.shards[shard_idx].lock();
+                self.lock.shards[shard_idx].changed.notify_all();
+            }
+            return;
         }
+        self.lock.remove_ticket_from_mask(self.mask, self.ticket, true);
     }
 }
 
 pub(crate) struct RangeWrite<'a> {
     lock: &'a RangeLock,
+    write_mask: u64,
     _writer: MutexGuard<'a, ()>,
 }
 
 impl Drop for RangeWrite<'_> {
     fn drop(&mut self) {
-        self.lock.state().writing.clear();
-        self.lock.changed.notify_all();
+        let mut m = self.write_mask;
+        while m != 0 {
+            let shard_idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.lock.shards[shard_idx].lock().writing.clear();
+        }
+        if self.write_mask != 0 {
+            self.lock.active_write_shards.store(0, Ordering::SeqCst);
+            let mut m2 = self.write_mask;
+            while m2 != 0 {
+                let shard_idx = m2.trailing_zeros() as usize;
+                m2 &= m2 - 1;
+                self.lock.shards[shard_idx].changed.notify_all();
+            }
+        }
         // `_writer` goes after this: the next writer begins.
     }
 }
@@ -223,7 +411,6 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(50));
         assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
-        // While it waits, new readers of its range wait too; others do not.
         assert!(lock.try_read((150, 160)).is_none());
         assert!(lock.try_read((300, 400)).is_some());
         drop(meeting);
@@ -260,11 +447,6 @@ mod tests {
         *s
     }
 
-    /// The case the lock is for: pages that a writer takes away and gives
-    /// back (here: a page's word set to `GAP` for the moment of the change),
-    /// readers of random ranges that check every page of theirs twice. No
-    /// reader ever sees a page in its gap, and readers apart from the change
-    /// went on during it.
     #[test]
     fn a_reader_never_sees_a_page_in_the_middle_of_a_change() {
         const PAGES: usize = 64;
@@ -318,7 +500,6 @@ mod tests {
                     let started = Instant::now();
                     let mut changes = 0;
                     while changes < 3000 && started.elapsed() < Duration::from_secs(20) {
-                        // One to three ranges at once, as a group of pages.
                         let ranges: Vec<Range> = (0..1 + next(&mut s) % 3)
                             .map(|_| {
                                 let a = (next(&mut s) as usize) % PAGES;
@@ -352,5 +533,28 @@ mod tests {
         assert!(reads > 600);
         assert!(during.load(Ordering::Relaxed) > 0, "no read went on during a change apart from it");
         assert_eq!(lock.readers(), 0);
+    }
+
+    #[test]
+    fn fast_path_disjoint_64k_buckets_scale_without_writer_stall() {
+        let lock = Arc::new(RangeLock::new());
+        // Writer holds shard 10 exclusively while 8 reader threads hammer shards 0..7 + shard 12.
+        let _w = lock.write(&[(10 << BUCKET_SHIFT, (10 << BUCKET_SHIFT) + 4096)]);
+        let total_reads = Arc::new(AtomicU64::new(0));
+        let workers: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let lock = lock.clone();
+                let total_reads = total_reads.clone();
+                let base = tid << BUCKET_SHIFT;
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        let _g = lock.read((base, base + 4096));
+                        total_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(total_reads.load(Ordering::Relaxed), 8000);
     }
 }

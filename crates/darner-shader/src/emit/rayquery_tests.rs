@@ -227,6 +227,7 @@ fn ray_query_program() -> HostShader {
             found: [1, 0],
             lifted: [1, 0],
             why: None,
+            nvapi_ser: false,
         },
     }
 }
@@ -378,3 +379,25 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
         v.validate(&mut hs.dxil).expect("the lifted program validates");
     }
 }
+
+#[test]
+fn hw_rt_ser_nvapi_reorder_hint_validates_with_dxil() {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let entry = s.entry;
+    let uav = s.root_uav_handle(0);
+    let i32t = s.t.i32;
+    let void = s.t.void;
+    let hint = s.m.i32(0x8001_0002);
+    let _token = s.nvapi_reorder_hint(entry, hint);
+    assert!(s.nvapi_uav.is_some(), "nvapi fake UAV must be declared");
+    let undef = s.m.undef(i32t);
+    let (at0, mask1, align) = (s.m.i32(0), s.m.i8(1), s.m.i32(4));
+    s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at0, undef, hint, undef, undef, undef, mask1, align]);
+    s.m.terminate(entry, Term::Ret);
+    let mut dxil = s.finish();
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut dxil).expect("dxil.dll accepts NVAPI fake-UAV SER hint");
+    }
+}
+

@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Local Windows native-CPU build template (uncomment on a dedicated RTX 4070 /
+# 13th-Gen laptop when building binaries strictly for that machine; keep
+# commented for portable/CI builds):
+#
+# [build]
+# rustflags = ["-C", "target-cpu=native"]

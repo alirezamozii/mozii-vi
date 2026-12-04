@@ -3031,17 +3031,32 @@ extern "system" fn depth_force_z_order_x(_: This, force: i32) {
 }
 
 /// `RSSetShadingRate(baseShadingRate, combiners)` (0x3e0, newer lists
-/// 0x3f0): `combiners` is null or two
-/// `D3D12_SHADING_RATE_COMBINER`s. Not applied; each distinct setting
-/// other than 1x1 with pass-through combiners (`D3D12_SHADING_RATE_1X1`,
-/// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
-/// state, is logged once (the first eight), to show whether the title
-/// shades coarsely at all.
-// shortcut: not applied; every pixel is shaded at full rate.
-extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
+/// 0x3f0): `combiners` is null or two `D3D12_SHADING_RATE_COMBINER`s.
+/// Forwarded to `ID3D12GraphicsCommandList5::RSSetShadingRate` when the host
+/// adapter supports VRS and `DARNER_VRS` is enabled (default on). Settings
+/// the host cannot apply (or when `DARNER_VRS=0` / unsupported) are logged
+/// once for the first eight distinct non-default combinations.
+extern "system" fn shading_rate(
+    #[cfg_attr(not(windows), allow(unused_variables))] this: This,
+    rate: u32,
+    combiners: *const [u32; 2],
+) {
     static NOTED: Noted = Noted::new();
     // SAFETY: the title passes null or two combiners.
-    let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
+    let raw_combiners = unsafe { combiners.as_ref() }.copied();
+    #[cfg(windows)]
+    {
+        if !this.is_null() {
+            let mut applied = false;
+            with_set_state(this, |list, s| {
+                applied = s.set_shading_rate(list, rate, raw_combiners);
+            });
+            if applied {
+                return;
+            }
+        }
+    }
+    let [first, second] = raw_combiners.unwrap_or([0, 0]);
     let setting =
         u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
     if setting != 0 && NOTED.first(setting) {
@@ -4195,7 +4210,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::host::emit_barriers(list, &[barrier]) };
         return;
     }
     let mut emitted_enhanced = false;
@@ -4231,7 +4246,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::host::emit_barriers(list, &[barrier]) };
         return;
     }
     if !g.uavs.is_empty() {
@@ -4240,7 +4255,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
         // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        unsafe { crate::host::emit_barriers(list, host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }

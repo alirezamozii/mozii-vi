@@ -19,7 +19,7 @@ impl Lower<'_> {
         mark_key: Option<super::MarkKey>,
     ) -> V {
         let (physical, twin) = self.raw_twin(src, index, sampler, props);
-        let h = self.heap_handle_noted(physical, sampler, per_lane, props, twin, mark_key);
+        let h = self.heap_handle_noted(src, physical, sampler, per_lane, props, twin, mark_key);
         if !sampler && props.0 & 0xff == 11 && view_start_remainder() {
             let root = if src.leaves().iter().any(|leaf| {
                 let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {

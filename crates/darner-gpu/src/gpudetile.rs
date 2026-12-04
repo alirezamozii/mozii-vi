@@ -36,15 +36,17 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// twenty without, in turn, each change said in the log. Asked when a
 /// texture's staging is made: a texture keeps the way it was made with.
 pub(crate) fn on() -> bool {
-    /// 0 off, 1 on, 2 in turn.
+    /// 0 explicit off, 1 explicit on, 2 in turn (`alt`), 3 unset (autotune).
     static MODE: OnceLock<u8> = OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("DARNER_GPU_DETILE").as_deref() {
+        Ok("0") => 0,
         Ok("1") => 1,
         Ok("alt") => 2,
-        _ => 0,
+        _ => 3,
     }) {
         0 => false,
         1 => true,
+        3 => crate::autotune::gpu_detile_active(),
         _ => {
             static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
             let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
@@ -335,6 +337,7 @@ pub(crate) fn jobs(
 /// set to the detiler's.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
     use crate::host::transition;
+    let _pix_detile = crate::prof::pix(list, crate::prof::ZoneKind::GpuDetile, "Tex:GpuDetile");
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
     unsafe {

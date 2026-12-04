@@ -1350,6 +1350,7 @@ pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
 /// run used, `library::finish`).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    crate::autotune::flush();
     refused::summary(true);
     library::finish();
 }

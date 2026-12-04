@@ -1,0 +1,456 @@
+Going past "playable" to the **absolute physical ceiling of PC hardware** means stopping all timid wrapper tweaks and executing a **total bare-metal systems overhaul** of `mozii-vi` (`Darner`)—all the way from rewriting the memory manager and building an optimizing RDNA2 SSA compiler to **live-patching RAGE 9's own Xbox binary in memory** and **statically recompiling its hottest CPU loops**.
+
+Every epic below is mapped straight onto your actual `Darner` crate layout (`darner-gpu`, `darner-shader`, `darner-hle`, `darner-loader`, `apps/darner`), ordered so each layer unlocks the next without breaking your build.
+
+---
+
+## Epic 0: Repo Hygiene, Monolith Surgery & Hard Telemetry (Before Touching a Single Optimization)
+
+*You cannot push a graphics runtime to 100% silicon efficiency blind. Right now `host.rs` is a 1.13 MB monolith (22,000+ lines) and there is no automated visual/frametime gate.*
+
+* [ ] **0.1 Purge AI Studio Web Junk & Lock Down Local Windows CI**
+* [ ] Delete stray Vite/Node files (`package.json`, `metadata.json`, `index.html`, `vite.config.ts`, `tsconfig.json`, `eslint.config.js`, `src/`, `public/`) and verify clean `git status`.
+* [ ] Run and pass `cargo clippy --workspace --all-targets --locked -- -D warnings`, `--all-features`, and `cargo test --workspace --locked` locally on Windows MSVC.
+* [ ] Add a local `xtask/src/bench.rs` harness that launches *GTA VI* into a deterministic save/replay, captures 60 seconds of PresentMon/ETW telemetry, and fails if 1% lows, VRAM peak, or SSIM visual score regress.
+
+
+* [ ] **0.2 Split the `crates/darner-gpu/src/host.rs` Monolith**
+* [ ] Decompose `host.rs` into isolated, testable modules with hard boundaries:
+* [ ] `host/device_caps.rs` (D3D12 feature probing, Options1–Options21, NVAPI/AGS init)
+* [ ] `host/alloc.rs` (Heap pools, placed aliasing, residency priority, WDDM budget)
+* [ ] `host/submit.rs` (Multi-queue command submission, timeline fences, zero-alloc command arenas)
+* [ ] `host/barriers.rs` (Exact Enhanced Barrier / Legacy Barrier state solver)
+* [ ] `host/present.rs` (Flip-model swapchain, HDR10, VRR/Tearing, Reflex hooks)
+* [ ] `host/dred.rs` (Automated DRED breadcrumb decoding mapped back to RAGE pass names + shader hashes)
+
+
+
+
+* [ ] **0.3 Build a Pro-Grade Live Profiler & Visual Regression Pipeline**
+* [ ] Integrate **Tracy Profiler** zones (behind a `tracy` cargo feature) across `shadow.rs`, `watch.rs`, `host/submit.rs`, `hwrt.rs`, `gpudetile.rs`, and `pipeline/make.rs` to plot exact microseconds per pass, mutex waits, and MB/frame crossing PCIe.
+* [ ] Inject **PIX / Nsight Graphics `PIXBeginEvent` / `PIXEndEvent` markers** around every RAGE 9 render pass, compute dispatch, and BVH build so you can open a single frame capture in NVIDIA Nsight Graphics and see exact GPU utilization, L2 hit rate, and register spills per shader.
+* [ ] Record 10 reference test checkpoints using `crates/darner-gpu/src/replay/record.rs`:
+1. Character close-up cutscene (skinning, hair, Wave32, eyes, RT shadows)
+2. Vice City neon night rain drive (RT reflections, wet asphalt, streaming)
+3. High-speed highway burst (DirectStorage, BCPack, LOD pop-in, VRAM eviction)
+4. Dense palm trees / swamp foliage in harsh sunlight (alpha-test, OMM, VRS, flicker)
+5. Interior-to-exterior doorway transition (RTGI bounce lighting, exposure, eye adaptation)
+6. Heavy explosion / gunfight (volumetrics, particles, SHAPE audio, CPU physics)
+7. Ocean / beachfront water (compute FFT water, refractions, volumetric clouds)
+8. Crowd-heavy club/beach scene (skinning matrices, crowd LODs, CPU draw submission)
+9. Pause menu / map / HUD overlay (DLSS pre-HUD separation, swapchain format)
+10. 60-minute soak route (memory leak detection, heap fragmentation, zero DRED hangs)
+
+
+
+
+
+---
+
+## Epic 1: Nuclear Memory Architecture — Eradicating the UMA Tax & Locking VRAM Under 6.0 GB
+
+*This is where 50%+ of your wasted RAM, VRAM, and PCIe stalls live. We kill conservative shadow-mirroring completely and replace it with a hardware-assisted virtual memory engine.*
+
+* [ ] **1.1 Tear Down Brute-Force Shadow Mirroring (`shadow.rs`, `watch.rs`, `pool.rs`)**
+* [ ] Replace per-submission brute-force memory hashing/diffing with a **4-Tier Allocation Classifier** tracked by virtual address range in a lock-free interval tree (`rangelock.rs` rewrite):
+* [ ] **Tier A — Immutable Static Assets:** Vertex/index buffers, static textures, static meshes → upload once via async DMA Copy queue, immediately decommit/free the host shadow mirror.
+* [ ] **Tier B — GPU-Private Render/Compute Data:** G-buffers, shadow cascades, depth/stencil, RTGI radiance caches, post-FX buffers → live 100% in `D3D12_HEAP_TYPE_DEFAULT` VRAM with **zero host RAM mirror** and **zero PCIe readbacks**.
+* [ ] **Tier C — CPU-Write / GPU-Read Frame Dynamics:** Constant buffers, instance matrices, particle emitters, UI quads → allocate directly inside **ReBAR CPU-Visible VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`)** via per-frame lock-free ring allocators (zero staging copies, zero PCIe double-hops).
+* [ ] **Tier D — True Bidirectional UMA Ranges:** Only the tiny fraction of pages actually read back by the Xbox CPU get tracked.
+
+
+* [ ] Implement **Hardware Page-Granularity Dirty Tracking** for Tier D ranges:
+* [ ] Use Windows `VirtualAlloc(..., MEM_WRITE_WATCH)` + `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` and Vectored Exception Handling (`PAGE_GUARD` / `PAGE_READONLY` write-fault traps) so **only modified 4 KiB pages** upload across PCIe—never entire 64 MB heaps.
+* [ ] Coalesce adjacent dirty 4 KiB pages into batched DMA copy commands (`CopyBufferRegion`) on the async copy queue.
+
+
+
+
+* [ ] **1.2 True 64 KiB Hardware Virtual Memory Aliasing (`tiles.rs`, `resource.rs`)**
+* [ ] Implement Xbox's exact 64 KiB physical page-table semantics using **D3D12 Reserved/Tiled Resources (`CreateReservedResource`)** backed by fixed 64 KiB physical heap tiles (`UpdateTileMappings`).
+* [ ] Support **true multi-format virtual aliasing** at the exact same GPU virtual address without creating duplicate committed buffers.
+
+
+* [ ] **1.3 Rebuild Frame-Graph Transient Render-Target Aliasing (`alias_rt.rs`)**
+* [ ] Fix every hazard keeping `DARNER_ALIAS_TARGETS=2` disabled:
+* [ ] Build a **per-frame pass lifetime solver** that computes exact first-write and last-read pass indices for every transient render target, depth buffer, and UAV scratch texture.
+* [ ] Pack non-overlapping render targets onto shared `ID3D12Heap` arenas via `CreatePlacedResource` using first-fit-decreasing bin packing (e.g., shadow cascades alias directly over post-FX, bloom, SSR, and volumetric buffers).
+* [ ] Strictly emit **`D3D12_RESOURCE_BARRIER_TYPE_ALIASING`** + **`ID3D12GraphicsCommandList::DiscardResource`** (or fast clear) whenever ownership transitions between aliased resources—eliminating 100% of garbage pixels and `0x887A0006` corruption.
+* [ ] Add automated unit tests verifying overlapping lifetimes, depth-vs-color heap tiers (Tier 1 vs. Tier 2 heaps), and aliasing barrier ordering.
+
+
+
+
+* [ ] **1.4 Precision Packing & Bandwidth Compression (`resource.rs`, `host.rs`)**
+* [ ] Audit intermediate HDR color/lighting/reflection buffers: downgrade redundant `R32G32B32A32_FLOAT` / `R16G16B16A16_FLOAT` targets (where alpha is unused and precision holds) to **`DXGI_FORMAT_R11G11B10_FLOAT`**—cutting VRAM and memory bandwidth by 50% on lighting passes.
+* [ ] Audit G-buffer normal/tangent targets for compact `R10G10B10A2_UNORM` / `R16G16_SNORM` compatibility without banding.
+* [ ] **Restore NVIDIA Ada Delta Color Compression (DCC):** Audit every single occurrence of `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` in `host.rs`, `resource.rs`, `pool.rs`, and `ambient.rs`.
+* [ ] Strip `ALLOW_UNORDERED_ACCESS` from every render target and depth buffer that is never actually written via a compute/pixel UAV.
+* [ ] Pass exact matching **`D3D12_CLEAR_VALUE`** on every RTV/DSV creation so hardware fast-clear and lossless DCC stay active (**+15–25% free effective memory bandwidth** on Ada's 128-bit bus).
+* [ ] Add a safe lazy-promotion path: if an unseen shader unexpectedly binds a non-UAV target as a UAV once, recreate and copy it cleanly once and record its resource signature in the persistent profile cache so it never stalls twice.
+
+
+
+
+* [ ] **1.5 Hard 6.0 GB WDDM Residency & Zero-Leak Memory Manager (`residency.rs`, `resource/quality.rs`)**
+* [ ] Query `IDXGIAdapter3::QueryVideoMemoryInfo` every frame and enforce a **hard 6.0–6.2 GB VRAM ceiling** on 8 GB GPUs (leaving 600–800 MB margin below Windows DWM's ~6.8 GB wall so PCIe spillover *never* triggers).
+* [ ] Pin critical frame allocations (G-buffers, active RT BVHs, DLSS history/buffers, descriptor heaps, shader tables) at `D3D12_RESIDENCY_PRIORITY_MAXIMUM` and transient heaps at `HIGH`.
+* [ ] Build a **Priority-Tiered Texture Residency & Mip Evictor**:
+* [ ] Keep **full Series X Mip-0** on foreground hero characters (Lucia/Jason), cutscenes, player vehicles, weapons, and UI.
+* [ ] Dynamically clamp distant architecture/terrain macro-textures by 1 mip level *only* when approaching the 6.0 GB ceiling, using sparse tile eviction (`UpdateTileMappings` unmap) instead of deleting whole textures.
+
+
+* [ ] Fix all session/mission-restart leaks: track every Xbox allocation generation ID and guarantee 100% deterministic destruction of retired heaps, descriptors, and staging buffers after fence retirement.
+
+
+
+---
+
+## Epic 2: Lock-Free Multi-Queue Submission, Enhanced Barriers & GPU-Driven Execution
+
+*Eliminate every single CPU bubble, mutex stall, spin-loop, and serialized queue wait so GPU utilization hits a locked 98–99%.*
+
+* [ ] **2.1 Zero-Allocation Command Recording Hot Path (`list.rs`, `list/thin.rs`, `draw.rs`)**
+* [ ] Eliminate **every** heap allocation (`Vec::new`, `Box::new`, `HashMap` lookup, `String` formatting), global lock, and atomic contention inside `DrawIndexedInstanced`, `Dispatch`, `SetGraphicsRoot*`, and thin command list replay.
+* [ ] Replace with **per-thread linear bump arenas** reset once per frame after fence retirement and flat fixed-index slot-maps for descriptors, root signatures, and PSOs.
+* [ ] Batch consecutive redundant state calls (viewports, scissors, blend factors, stencil refs, shading rates, root constants) inside `draw.rs` so only dirty diffs hit the D3D12 driver.
+
+
+* [ ] **2.2 True 3-Queue Hardware Parallelism (`host/two_queues.rs`, `queue/behind.rs`, `host/submit.rs`)**
+* [ ] Map Xbox's **Direct Graphics**, **Async Compute**, and **DMA Copy** queues 1:1 to distinct hardware D3D12 queues with fine-grained timeline fence sync—never flatten async compute passes (culling, lighting, volumetrics, post-FX, RT denoising) onto the main graphics queue.
+* [ ] Implement a clean **2-to-3 Frame-in-Flight Ring Architecture** with zero per-submission `WaitForSingleObject` stalls.
+* [ ] Convert non-critical GPU→CPU readbacks (occlusion queries, stats, histogram exposure readbacks) to **1–2 frame deferred ring reads** so the CPU never freezes waiting for the GPU mid-frame.
+
+
+* [ ] **2.3 Full Migration to D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`)**
+* [ ] Replace legacy resource state transitions (`ResourceBarrier` legacy API) with **Enhanced Barriers (`Barrier` on `ID3D12GraphicsCommandList7`)** using `D3D12_BARRIER_SYNC`, `D3D12_BARRIER_ACCESS`, and `D3D12_BARRIER_LAYOUT`.
+* [ ] Match Xbox D3D12.X's relaxed cache-flush semantics exactly (using leaked GDK rules): split barriers across passes, merge adjacent transitions into single calls, and eliminate unnecessary full-pipeline UAV flushes that stall Ada SMs.
+
+
+* [ ] **2.4 Native GPU-Driven `ExecuteIndirect` & Multi-Draw Indirect (`indirect.rs`)**
+* [ ] Rewrite `indirect.rs` so RAGE 9's GPU-driven culling and indirect draw/dispatch argument buffers execute **100% natively on the GPU** via `ID3D12GraphicsCommandList::ExecuteIndirect` without CPU readbacks or spin-locks.
+* [ ] Where Xbox indirect command signatures differ in stride/layout from PC D3D12, run a **0.05 ms GPU Compute Argument-Translator Shader** right before `ExecuteIndirect`—keeping the entire culling→draw loop strictly on-GPU.
+
+
+* [ ] **2.5 Kill All CPU Spin-Loops for Laptop Power Efficiency (`shadow.rs`, `watch.rs`, `rangelock.rs`, `indirect.rs`, `timeline/`)**
+* [ ] Audit every `std::hint::spin_loop()` across the entire workspace.
+* [ ] Replace long/unbounded busy-spins with a strict **short bounded backoff (max 16–32 pauses → `WaitOnAddress` / OS event)** so idle worker threads immediately sleep at 0W—freeing 15–25W of thermal/Dynamic Boost budget straight back to the RTX 4070 Laptop GPU.
+
+
+
+---
+
+## Epic 3: Nuclear RDNA2-to-DXIL Optimizing SSA Compiler (`crates/darner-shader`)
+
+*This is the heart of both **zero visual glitches** and **+30–50% raw GPU FPS**. Stop patching instruction-by-instruction lifters; build a real optimizing compiler.*
+
+* [ ] **3.1 Structured SSA Intermediate Representation & Control-Flow Structurizer**
+* [ ] Build a clean **RDNA2 ISA → Structured SSA IR** pipeline inside `darner-shader`:
+* [ ] Reconstruct exact Control Flow Graphs (CFG), dominator trees, loop headers, and structured `if/else/loop/switch` regions from raw RDNA2 `s_cbranch_execz`, `s_and_saveexec_b64`, `s_or_b64`, and `s_xor_b64` patterns.
+* [ ] Track exact **`EXEC` mask divergence** across every merge block so divergent lanes **never** corrupt bone skinning matrices, vertex positions, or lighting accumulation (permanently killing missing faces/heads, exploding vertices, and flickering shadows).
+
+
+
+
+* [ ] **3.2 Surgical NVIDIA Wave32 Lowering Backend (`emit/wave.rs`)**
+* [ ] Run static wave-dependency analysis on every one of the ~26,500 RDNA2 shaders:
+* [ ] **Class 1 (Zero cross-lane ops):** Emit pure native **Wave32 SM 6.6/6.7 DXIL** with zero emulation overhead.
+* [ ] **Class 2 (32-lane safe ops / quad ops):** Lower directly to native HLSL `QuadReadAcrossX/Y/Diagonal`, `WaveReadLaneAt`, `WaveActiveAllTrue/AnyTrue`, and `WavePrefixCountBits` with proper helper-lane guards (`VICTORY_QUAD_GUARD` correctness without slow branches).
+* [ ] **Class 3 (True 64-lane ballot/shuffle dependencies):** Emit minimal paired-warp or tight-scoped shared-memory emulation *only* for the exact dependent instructions—never penalizing the whole shader.
+
+
+* [ ] Fix every RDNA2 `DPP` (Data Parallel Primitives), `DS_SWIZZLE`, `v_permlane16_b32`, `v_permlane16_swap`, and 64-bit `v_mbcnt_lo/hi` lowering edge case with a comprehensive automated test suite verified against reference GPU execution.
+
+
+* [ ] **3.3 Aggressive DXIL Optimization & Register-Pressure Reduction (`emit/bitcode/opt.rs`)**
+* [ ] Implement full compiler optimization passes before emitting final DXIL bitcode:
+* [ ] **Dead Code Elimination (DCE)** & unused-output stripping
+* [ ] **Global Value Numbering (GVN)** & Common Subexpression Elimination (CSE)
+* [ ] **Constant Folding, Algebraic Simplification & FMA Fusion** (`mad`/`fma` contraction)
+* [ ] **Bitcast & Redundant Mask Elimination** (removing thousands of synthetic RDNA2 bit-packing ops)
+* [ ] **Live-Range Tightening / Rematerialization** to drive compiled Ada VGPR counts **below 64–96 registers per thread**—eliminating local-memory VRAM register spills that murder 128-bit memory buses.
+
+
+* [ ] **Native 16-Bit Math Preservation:** Lower RDNA2 packed FP16/INT16 instructions (`v_pk_fma_f16`, `v_pk_add_f16`, `v_pk_mul_f16`, `v_cvt_pkrtz_f16_f32`) directly into **SM 6.2+ native `float16_t` / `int16_t**` DXIL ops instead of upcasting to `f32`—cutting register footprint in half and unlocking Ada dual-issue math throughput.
+
+
+* [ ] **3.4 Total Elimination of Dirty-Mark Atomic Instrumentation (`emit/own_bits.rs`)**
+* [ ] Upgrade static resource-usage analysis in `own_bits.rs` to prove which UAV/buffer writes target Tier B GPU-private resources.
+* [ ] Strip **100% of dirty-mark atomic writes** from GPU-private render, compute, lighting, post-FX, and RT shaders—unlocking an immediate **+30–50% raw shader throughput jump**.
+* [ ] Only emit lightweight coarse dirty markers on the handful of shaders provably writing to Tier D CPU-readback ranges.
+
+
+* [ ] **3.5 Native SM 6.6 Bindless Descriptors & Mesh/Amplification Shaders**
+* [ ] Lower Xbox raw 128-bit `V#` / 256-bit `T#` GPU virtual-address descriptor fetches directly onto **SM 6.6 `ResourceDescriptorHeap` & `SamplerDescriptorHeap**` (`D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`), killing descriptor table patching CPU overhead.
+* [ ] Translate Xbox RDNA2 **NGG (Next-Gen Geometry) / Primitive Shaders** cleanly onto **D3D12 Mesh & Amplification Shaders (SM 6.5/6.6)** with exact culling masks, export-attribute packing, and `SV_Barycentrics` support—fixing flickering foliage, crowds, and distant city LOD popping.
+
+
+* [ ] **3.6 Exact Console Numeric Precision & IEEE/DX9 Parity**
+* [ ] Match Xbox RDNA2 exact NaN/Inf/Denormal/Clamp rules (`v_max_f32` vs. `v_max_num_f32`, `v_med3_f32`, `oMod` ×2/×4/÷2 modifiers, `clamp` saturation bits, `rcp`/`rsq` zero handling) so **black-box artifacts, NaN bloom explosions, and broken skybox gradients vanish permanently**.
+
+
+* [ ] **3.7 Whole-Archive Offline AOT Shader Compiler & Zero-Stutter PSO Cache (`shader_cache.rs`, `pipeline/make.rs`)**
+* [ ] Build a standalone multi-threaded **AOT Offline Pre-Compiler (`darner-precompile`)** that scans GTA VI's shader archives on first install, translates all ~26,500+ RDNA2 shaders across all CPU cores, validates every single DXIL module (`dxilval`), and builds a serialized **`ID3D12PipelineLibrary`** on disk.
+* [ ] Automatically version-key the cache to GPU driver version + compiler hash.
+* [ ] For any rare runtime PSO permutation miss, compile **100% asynchronously on E-cores** while rendering a clean fallback/skip without ever stalling the main 16.67 ms render thread.
+
+
+
+---
+
+## Epic 4: Zero-Compromise Graphics, Lighting, Shadows, Textures & Volumetrics Perfection
+
+*Every single visual bug gets hunted down and fixed to match or beat Xbox Series X image quality.*
+
+* [ ] **4.1 100% GPU Compute Texture Detiling for Every Console Format (`gpudetile.rs`, `texture.rs`, `texture/ahead.rs`)**
+* [ ] Implement full GPU async compute detiling for **every** Xbox RDNA2 swizzle mode (`SW_64KB_S_X`, `SW_64KB_D_X`, `SW_64KB_R_X`, `SW_64KB_Z_X`, `SW_4KB_*`) across:
+* [ ] All uncompressed formats (`R8`, `RG8`, `RGBA8`, `R16F`, `RG16F`, `RGBA16F`, `R11G11B10F`, `R10G10B10A2`, `R32F`, depth/stencil)
+* [ ] All block-compressed formats (**BC1, BC2, BC3, BC4, BC5, BC6H, BC7**) including full mip-tail packing (`mip_tail` swizzle math)
+* [ ] **2D Texture Arrays & Cubemaps** (fixes broken reflection probes, decals, and skyboxes)
+* [ ] **3D Volume Textures** (fixes blocky/corrupted volumetric clouds, Vice City atmospheric fog, and 3D color-grading LUTs)
+
+
+* [ ] Verify **bit-exact parity** against the CPU `AddrLib` reference detiler via automated unit tests on every format and dimension.
+* [ ] Make `DARNER_GPU_DETILE=1` unconditionally default-on once all formats pass bit-exact verification—dropping system RAM usage by 8–12 GB and deleting CPU upload spikes.
+
+
+* [ ] **4.2 Perfect Shadow Maps, Depth Precision & Stencil Semantics (`draw.rs`, `list.rs`)**
+* [ ] Audit Xbox reversed-Z depth buffer clear values, `DepthBias`, `SlopeScaledDepthBias`, `DepthBounds` (`OMSetDepthBounds`), and depth-clip disable flags (`DepthClipEnable`) to eliminate shadow acne, peter-panning, and flickering shadow cascade seams.
+* [ ] Verify exact MSAA sample positions, `OMSetSampleMaskX`, and conservative rasterization modes used by RAGE 9's decal and shadow passes.
+
+
+* [ ] **4.3 Smart Hardware VRS Tier 2 (`draw.rs`, `list.rs`, `host.rs`)**
+* [ ] Beyond forwarding the game's own `RSSetShadingRate` calls, add an optional **Ada Motion + Luminance VRS Tier 2 Image Generator** (a 0.1 ms compute pass reading velocity + previous-frame luminance variance):
+* [ ] Forces crisp `1x1` on faces, text, sharp edges, foliage silhouettes, and thin specular highlights.
+* [ ] Applies `1x2` / `2x1` / `2x2` only on uniform sky, flat shadows, and fast motion-blurred periphery—delivering **+12–18% free pixel-shader & bandwidth savings** with zero visible degradation.
+
+
+
+
+* [ ] **4.4 Sampler Quality, Anisotropic Filtering & Texture Sharpness (`mip_bias.rs`)**
+* [ ] Automatically enforce **16× Anisotropic Filtering** on road, floor, and terrain samplers (fixing blurry streets ahead of cars at almost zero cost on Ada).
+* [ ] Wire dynamic **`log2(render_res / output_res)` negative MIP LOD bias** strictly synced to DLSS internal scaling ratio (never over-biasing normal maps or alpha-tested foliage to prevent shimmering).
+
+
+
+---
+
+## Epic 5: Hardware Ray Tracing Overdrive — Beating Console RT at 60 FPS (`hwrt.rs`, `rayquery.rs`)
+
+*Console RTGI and RT reflections are the visual soul of GTA VI. Don't turn RT off—rebuild it with Ada's 3rd-gen RT cores, SER, OMM, and DLSS Ray Reconstruction so it runs faster and looks cleaner than Xbox Series X.*
+
+* [ ] **5.1 100% Visual Parity in `RayQuery` Lifting (`darner-shader/src/emit/rayquery.rs`)**
+* [ ] Audit every translated RDNA2 `image_bvh64_intersect_ray` loop against Xbox GDK semantics:
+* [ ] Exact ray flags (`RAY_FLAG_FORCE_OPAQUE`, `CULL_BACK_FACING_TRIANGLES`, `ACCEPT_FIRST_HIT_AND_END_SEARCH`, `SKIP_PROCEDURAL_PRIMITIVES`)
+* [ ] Exact `TMin` / `TMax` epsilon handling (fixes self-intersection shadow speckles and light leaks through thin walls)
+* [ ] Exact 8-bit `InstanceInclusionMask` mapping (fixes missing player reflections, missing car interiors, or missing glass reflections)
+* [ ] Proper **alpha-tested non-opaque candidate hit handling** (`COMMITTED_TRIANGLE_HIT` vs. `CANDIDATE_NON_OPAQUE_TRIANGLE`) so RT shadows cast accurately through chain-link fences, palm fronds, and grates.
+
+
+
+
+* [ ] **5.2 Inject NVIDIA Shader Execution Reordering (`SER`) into Translated RT Shaders**
+* [ ] Integrate **NVAPI DXR / HLSL SER extensions** (`NvReorderThread` / `NvHitObject`) directly into `rayquery.rs` emission on Ada Lovelace / Blackwell GPUs.
+* [ ] Automatically insert a coherence-hint reorder right after diffuse RTGI bounce ray hits and glossy reflection hits—sorting incoherent bounce rays in silicon for a **+20–40% hardware RT shading speedup** on RTX 40-series GPUs.
+
+
+* [ ] **5.3 Opacity Micromaps (`OMM`) for Foliage, Hair & Fences (`hwrt.rs`)**
+* [ ] Detect alpha-tested BLAS geometry inputs during `BuildRaytracingAccelerationStructure` interception.
+* [ ] Bake 2-state/4-state **Ada Opacity Micromaps (`D3D12_RAYTRACING_OPACITY_MICROMAP`)** asynchronously on asset load and attach them to BLAS descriptors—letting 3rd-gen RT cores resolve transparent vs. opaque micro-triangles in fixed-function silicon instead of stalling on shader any-hit loops.
+
+
+* [ ] **5.4 Ultra-Tight Under-1.0 GB BVH Memory Engine (`hwrt.rs`)**
+* [ ] Stress-test and harden **Async Static BLAS Compaction (`DARNER_HW_RT_COMPACT`)**: ensure zero use-after-free, sub-allocated compacted heaps (eliminating 64 KiB alignment waste via compacted-pool packing), and 40–50% BVH VRAM reduction.
+* [ ] Strictly enforce **in-place `PERFORM_UPDATE` BLAS refits** for skinned characters, cloth, vehicles, and swaying palm trees with zero full rebuilds.
+* [ ] Pool all BVH build/update scratch buffers inside a single **32–64 MB reusable ring buffer** with exact UAV barriers—permanently ending scratch fragmentation and RT `0x887A0006` hangs.
+* [ ] Add **Smart Distant Sub-Pixel TLAS Culling**: skip injecting tiny sub-pixel props/clutter into the TLAS beyond configurable distance (e.g., 140 m on 8 GB mode) while keeping all buildings, roads, cars, trees, and hero silhouettes intact.
+
+
+* [ ] **5.5 Swap Heavy Console RT Denoisers for DLSS 3.5+ Ray Reconstruction (`streamline.rs`, `hwrt.rs`)**
+* [ ] Identify RAGE 9's multi-pass compute RTGI and RT reflection denoiser dispatches by shader hash / render-pass signature.
+* [ ] Intercept the **raw noisy RT radiance/reflection outputs** plus exact **G-buffer albedo, specular albedo, world-space normals, roughness, linear depth, and per-pixel motion vectors**.
+* [ ] Bypass RAGE 9's heavy compute denoisers and pipe everything straight into **NVIDIA Streamline DLSS Ray Reconstruction (Transformer model)** on Tensor Cores—**saving 3–5 ms of shader frame time** while delivering dramatically crisper reflections and zero blotchy GI noise compared to consoles.
+
+
+
+---
+
+## Epic 6: Native DLSS 4 Transformer Upscaling, Pre-HUD Pipeline, Reflex & HDR10 (`streamline.rs`, `host/present.rs`)
+
+*Zero Frame Generation—pure native 60 FPS latency with crispest-possible 1080p/1440p reconstruction.*
+
+* [ ] **6.1 Pixel-Perfect Pre-HUD Scene Extraction (`streamline.rs`, `draw.rs`)**
+* [ ] Hook RAGE 9 right **before** Rockstar's console TAA/FSR4 pass and **before** HUD/minimap/subtitle compositing.
+* [ ] Verify exact **sub-pixel camera jitter offsets** (`JitterOffsetX/Y`), **motion vector coordinate space & sign** (`MVScaleX/Y`), **auto-exposure texture**, and **camera-cut reset flags** (preventing 1-frame ghost smears on cutscene camera cuts).
+* [ ] Bypass/nop Rockstar's internal TAA/FSR4 dispatch completely so you never double-upscale or double-sharpen.
+
+
+* [ ] **6.2 Wire Latest DLSS Transformer Super Resolution Model**
+* [ ] Expose clean DLSS presets (`DLAA`, `Quality ~67%`, `Balanced ~58%`, `Performance ~50%`, plus custom dynamic-resolution scale `60%–75%`) running on the latest **Transformer SR preset** for ultra-stable thin lines (power lines, fences, palm fronds, car grilles) at ~720p→1080p.
+* [ ] Composite all UI/HUD elements on a clean native-resolution post-upscale pass.
+
+
+* [ ] **6.3 Full NVIDIA Reflex Low-Latency Pipeline**
+* [ ] Wire `slReflexSetOptions` (`On` / `Boost`) + exact per-frame markers (`SIMULATION_START`, `SIMULATION_END`, `RENDERSUBMIT_START`, `RENDERSUBMIT_END`, `PRESENT_START`, `PRESENT_END`, `INPUT_SAMPLE`) straight into the main game loop—slashing click-to-photon latency to native PC shooter levels.
+
+
+* [ ] **6.4 True HDR10 / WCG & Tear-Free VRR Presentation (`host/present.rs`)**
+* [ ] Support `DXGI_SWAP_EFFECT_FLIP_DISCARD` with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` for clean HDR10 and G-Sync/FreeSync VRR without DWM composition lag.
+
+
+
+---
+
+## Epic 7: DirectStorage 1.2 GPU Decompression & Zero-Pop-In Open-World Streaming (`darner-hle/src/modules/dstorage.rs`)
+
+*Driving 200 mph across Vice City shouldn't turn roads into clay or stutter your frame time.*
+
+* [ ] **7.1 Real Windows DirectStorage 1.2+ Passthrough**
+* [ ] Replace blocking or CPU-bound Xbox `IDStorageQueueX` shims in `dstorage.rs` with native Windows **DirectStorage 1.2+ (`dstorage.dll` + `dstoragecore.dll`)** configured with `DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES` and GPU decompression queues.
+
+
+* [ ] **7.2 Hardware GPU Compute Decoders for Xbox `BCPack`, `Kraken` & `Zlib**`
+* [ ] Implement native GPU compute decompression shaders for Xbox's proprietary **`BCPack`** texture format (the #1 asset streaming bottleneck on PC ports of Series X builds) plus fast SIMD/GPU decoders for RPF9 **Oodle Kraken / Zlib** chunks.
+* [ ] Stream decoded blocks directly from DirectStorage staging rings straight into **Epic 4's GPU Detiler** inside VRAM—meaning compressed disk bytes go **NVMe → VRAM → GPU Decode → GPU Detile → Ready Texture** with almost zero CPU touch!
+
+
+* [ ] **7.3 Dynamic Streaming Pool & Predictive Prefetch**
+* [ ] Run file I/O completion workers strictly on **E-cores** with async overlapped Windows `ReadFileEx` / `IORING` (`CreateIoRing`) fallback when DirectStorage isn't active.
+
+
+
+---
+
+## Epic 8: Complete Xbox OS / GDK Parity, Pro Audio DSP, Raw Input & True 60/120 Hz Engine Pacing
+
+*Zero crashes from prologue to credits, zero crackling audio, and native PC feel.*
+
+* [ ] **8.1 Clean-Room GDK System Library Completion (`darner-hle/src/modules/kernel.rs`, `xmem.rs`)**
+* [ ] Audit every stubbed export across `kernelx`, `xgameruntime`, `xmem`, `xuser`, and `xstorage` against leaked GDK specs and replace every dummy `return S_OK` stub that affects mission scripts, save containers, networking telemetry, or async worker threads.
+* [ ] Implement full crash-safe **Connected Storage / Savegame Container** persistence with atomic write-and-rename backups so saves never corrupt on unexpected exits.
+
+
+* [ ] **8.2 Real-Time `SHAPE` Hardware Audio DSP & Spatial Audio (`darner-hle/src/modules/audio.rs`)**
+* [ ] Implement full SIMD-vectorized (AVX2) software decoders for Xbox's hardware **SHAPE** audio codecs (XMA2, Opus, ADPCM) and accurate **Project Acoustics / XAudio2** spatial reverb mixing.
+* [ ] Register audio mixing threads with Windows MMCSS (`AvSetMmThreadCharacteristicsW("Pro Audio")`) at real-time priority, completely decoupled from render-thread spikes—zero audio crackle or voice cutoffs during massive explosions.
+
+
+* [ ] **8.3 True Native PC Mouse, Keyboard & Controller Input**
+* [ ] Replace emulated analog-stick mouse wrappers (which suffer from deadzones, non-linear turn caps, and acceleration curves) by hooking RAGE 9's camera/aim delta inputs directly for **1:1 raw mouse input** (`WM_INPUT` Raw Input API) with separate on-foot, aiming, driving, and flying sensitivities.
+* [ ] Support full hot-pluggable **Xbox + DualSense** (including adaptive trigger / haptic translation via HID) without stalling the game loop.
+
+
+* [ ] **8.4 True 60/120 Hz Engine Clock & Physics Patching (`darner-loader/src/frame_rate.rs`, `host/pace.rs`)**
+* [ ] Reverse-engineer RAGE 9's exact internal vblank wait, fixed-timestep physics accumulator, cutscene animation clock, cloth/hair solver step, and vehicle suspension sub-stepping.
+* [ ] Patch delta-time clamping cleanly so **60 FPS and 120 FPS** run with **100% accurate console physics, driving grip, animation speed, and cutscene lip-sync**—zero sped-up animations or jittery vehicle physics.
+* [ ] Implement a **sub-millisecond GPU-synchronized micro-pacer** (`pace.rs`) locking frame-time variance within ±0.3 ms of 16.67 ms.
+
+
+
+---
+
+## Epic 9: THE WILD FRONTIER — Live Binary Patching, Hybrid Static Recompilation & Native Engine Surgery
+
+*This is where we stop acting like an emulator/compatibility layer and start turning the Xbox binary into a **true native PC engine**. This is how you squeeze the last 25–40% of performance that no wrapper can ever reach.*
+
+* [ ] **9.1 Live-Patch RAGE 9's Internal Memory Allocator & Scalability Tables (In-RAM Binary Hooks)**
+* [ ] Reverse-engineer RAGE 9's startup hardware/memory-pool initializer inside `GTA6.exe` (via Ghidra/IDA + `darner-loader` signature scanning).
+* [ ] Hook **`XSystemGetDeviceType` & RAGE's internal pool table** to unlock a **True Custom PC Scalability Engine** directly inside the game's own renderer—exposing native engine knobs instead of hacking around them externally:
+* [ ] Independent toggles/scales for **RTGI ray count & bounce depth**, **RT reflection resolution & roughness cutoff**, **shadow cascade count & resolution**, **volumetric cloud/fog raymarch steps**, **pedestrian & vehicle density**, **LOD draw distance**, and **grass density**.
+* [ ] Directly tell RAGE 9's own streaming budget allocator the exact discrete PC VRAM size (`6000 MB` on 8 GB laptops) so the engine's *own* streamer manages mip/mesh budgets gracefully instead of fighting an external VRAM evictor!
+
+
+
+
+* [ ] **9.2 Live-Patch RAGE 9's Job System & Fiber Scheduler for Heterogeneous PC CPUs**
+* [ ] Xbox assumes 7 identical Zen 2 cores with fixed console affinity masks. Reverse-engineer RAGE 9's internal `rage::sysTaskManager` / worker thread pool inside the binary.
+* [ ] Patch the worker pool count and thread affinity masks directly at load time so RAGE scales across **all high-IPC P-cores** on desktop/laptop Intel/AMD CPUs (removing the console 30 FPS CPU simulation ceiling completely) while pinning background streaming/decompression jobs to **E-cores**.
+
+
+* [ ] **9.3 Hybrid Static Recompilation of the Top 50 Hottest CPU Loops (AOT LLVM Lift)**
+* [ ] Profile `GTA6.exe` with VTune / Tracy / ETW to find the **top 30–50 hottest x86-64 CPU functions** consuming frame time (command-list encoding, frustum/occlusion culling, bone skinning, physics broadphase, BVH instance prep, UMA-assuming buffer copies).
+* [ ] Statically lift those exact functions out of the Xbox binary via an **LLVM static recompiler** (or clean-room reverse-engineered Rust/C++ replacements compiled with `-C target-cpu=native` AVX2/FMA/BMI2), stripping out Xbox UMA polling loops, redundant locks, and console D3D12.X translation thunks.
+* [ ] Detour-hook the original `.exe` entry points inside `darner-loader` straight into our native compiled Rust/C++ fast paths—**deleting the translation tax on the hottest CPU loops completely**.
+
+
+* [ ] **9.4 Direct GPU-Memory Native Engine Rendering Hooks**
+* [ ] Identify RAGE 9's internal `grcDevice` / `D3D12X` render-pass submission functions and bypass COM vtable wrapping entirely on the hottest draw/dispatch/barrier paths—routing directly from hooked engine call sites straight into `darner-gpu`'s lock-free command encoder.
+
+
+* [ ] **9.5 Moonshot Alternative Backend: Bare-Metal Vulkan 1.4 Engine (`darner-vk`)**
+* [ ] Build a clean-room native **Vulkan 1.4 backend** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_descriptor_buffer`, `VK_KHR_ray_query`, `VK_EXT_opacity_micromap`, `VK_EXT_mesh_shader`, `VK_EXT_external_memory_host`, `VK_NV_ray_tracing_invocation_reorder`) running directly on Windows & Linux.
+* [ ] Why? Direct `VK_EXT_descriptor_buffer` + `VK_EXT_external_memory_host` + zero-overhead pipeline libraries can beat D3D12's CPU driver overhead by another **10–20%** on both Windows NVIDIA and Linux AMD RADV.
+
+
+
+---
+
+## Epic 10: RTX 4070 Laptop 8 GB (AD106) Extreme Hardware-Specific Mastery
+
+*Tuning every millimeter of the pipeline specifically for your exact silicon: AD106 (4,608 CUDA, 36 SMs, 3rd-Gen RT, 4th-Gen Tensor, 32 MB L2, 128-bit 256 GB/s bus, 6.8 GB usable VRAM, ~105W laptop power wall) + 13th-Gen Intel Core i7 Hybrid CPU + 32 GB RAM.*
+
+* [ ] **10.1 32 MB L2 Cache Pass-Fusion & Working-Set Tiling**
+* [ ] Profile pass-to-pass VRAM traffic in NVIDIA Nsight Graphics; fuse or tile-order dependent compute/post-FX dispatches (lighting → fog → exposure → bloom) so intermediate working sets stay **under 24 MB**, hitting **terabyte-per-second on-die L2 cache** instead of saturating the 256 GB/s 128-bit GDDR6 bus.
+
+
+* [ ] **10.2 Hard 6.0 GB VRAM Budget Profile (`PLAY_ADA_8GB.cmd` / `rig.rs`)**
+* [ ] Lock target allocations cleanly below Windows DWM's 6.8 GB cliff:
+* [ ] **Textures & Mips:** 2.5 GB cap (Series X hero Mip-0 + smart distant Mip-1)
+* [ ] **Aliased G-Buffers & Render Targets:** 1.3 GB cap (placed `ID3D12Heap` aliasing + `R11G11B10F` + DCC)
+* [ ] **Compacted RT BVHs & Shared Scratch:** 0.95 GB cap (BLAS compaction + OMM + distant clutter cull)
+* [ ] **Geometry, Descriptors & ReBAR Rings:** 0.75 GB cap
+* [ ] **DLSS SR + RR + Native 1080p Swapchain:** 0.45 GB cap
+* [ ] **Total Peak:** **~5.95 GB VRAM** (850 MB safety buffer—zero PCIe spillover ever)
+
+
+
+
+* [ ] **10.3 Laptop Dynamic Boost Co-Scheduling (`cores.rs`)**
+* [ ] Pin **RAGE Main Sim, Physics, Render Thread, and DX12 Submit** strictly to **Intel 13th-Gen P-cores** (`GetSystemCpuSetInformation` max efficiency class).
+* [ ] Pin **AOT/runtime PSO compilation, DirectStorage I/O, RPF9 streaming, and SHAPE audio** strictly to **E-cores**.
+* [ ] Combine with **zero spin-loops (Epic 2.5)** so CPU package draw stays around 25–35W instead of 65W+, unlocking full **100–115W GPU Dynamic Boost** and maximum sustained boost clocks without thermal throttling.
+
+
+* [ ] **10.4 Locked 60 FPS (16.67 ms) No-Frame-Gen Target Budget**
+* [ ] Target **1080p output via DLSS 4 Transformer Quality (~720p internal)** + **Full Console RTGI & RT Reflections (SER + OMM + DLSS Ray Reconstruction)** + **Console Shaders + 16× AF + Reflex On**:
+* [ ] CPU Sim + Lock-Free Command Encode (overlapped): **under 4.0 ms**
+* [ ] PCIe / UMA Residual Overhead: **under 0.5 ms**
+* [ ] Raster, G-Buffer, Shadows, Volumetrics (Wave32 + DCC + VRS + Zero Atomics): **~6.0 ms**
+* [ ] Hardware RTGI + RT Reflections (Ada RT Cores + SER + OMM + DLSS RR): **~4.2 ms**
+* [ ] DLSS 4 Transformer SR + Post-FX + Crisp HUD Present: **~1.2 ms**
+* [ ] **Total GPU Frame Time:** **~11.9–15.5 ms → Rock-solid locked 60 FPS (64–84 FPS uncapped), zero Frame Generation, cleaner RT and image stability than Xbox Series X.**
+
+
+
+
+
+---
+
+## Epic 11: Endgame Validation — 100% Story Completion & Ship-Grade Stability
+
+* [ ] **11.1 Full Prologue-to-Credits Mission Soak Verification**
+* [ ] Audit and fix every mission-script trigger, cutscene transition, heist reload, character switch (Lucia ↔ Jason), and interior streaming boundary across 100% of the main story.
+
+
+* [ ] **11.2 6-Hour Zero-Leak, Zero-Hang Stress Test**
+* [ ] Verify flat RAM (under 14 GB) and flat VRAM (under 6.0 GB on 8 GB cards) over 6 continuous hours of driving, flying, cutscenes, and mission retries with **`DARNER_D3D12_DRED=light`** reporting zero device removals.
+
+
+* [ ] **11.3 Automated Console-Parity Sign-Off**
+* [ ] Pass automated perceptual diff (**greater than 97% SSIM** against Xbox Series X reference captures, or higher clarity where DLSS SR + RR surpass console TAA/denoisers) across all 10 benchmark scenes with zero missing faces, zero foliage/shadow flicker, zero NaN bloom, and zero audio crackle.
+
+
+
+---
+
+### Expected Progression Curve (RTX 4070 Laptop 8 GB — 1080p DLSS Quality, No Frame Gen)
+
+| Milestone Completed | Native FPS (Avg / 1% Low) | VRAM / System RAM | Visual & RT Status |
+| --- | --- | --- | --- |
+| **Baseline (Today)** | ~17 / 9 FPS | 6.8+ GB spill / 27 GB RAM | Flicker, RT off or broken, frequent stutters |
+| **After Epics 0–2** *(Memory, Aliasing, DCC, Lock-Free Multi-Queue)* | **35–45 / 28 FPS** | **6.1 GB / 14 GB RAM** | Zero VRAM spillover, smooth frame pacing |
+| **After Epics 3–4** *(SSA Wave32 Compiler, Zero Atomics, Full GPU Detile)* | **52–65 / 44 FPS** | **5.9 GB / 12 GB RAM** | **Zero shader/face/foliage/cloud glitches** |
+| **After Epics 5–8** *(DXR SER + OMM + DLSS RR + DirectStorage + 60 Hz Physics)* | **60–75 / 56 FPS** | **5.95 GB / 12 GB RAM** | **Full Console RTGI + RT Reflections + Audio + Zero Pop-In** |
+| **After Epics 9–10** *(Live RAGE Patches + Hybrid Static Recomp + Ada L2 Tuning)* | **Locked 60+ (70–90 uncapped) / 60 FPS** | **5.8 GB / 11 GB RAM** | **Matches or beats Xbox Series X visuals at 2× console FPS** |
+
+Execute this roadmap strictly **one epic (and one sub-task branch) at a time on your local Windows PC** with `cargo clippy`, `cargo test`, and Nsight/PresentMon measurements after every merge—that discipline is the entire difference between endless broken vibe-coded forks and actually hitting the silicon limit.

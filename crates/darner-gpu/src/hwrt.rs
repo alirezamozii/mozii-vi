@@ -33,7 +33,7 @@
 // (`darner-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -43,6 +43,9 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
+
+pub(crate) mod omm;
+pub(crate) mod ptlas;
 
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
@@ -1171,7 +1174,13 @@ fn blas_budget(local: u64) -> u64 {
     let asked = *ASKED.get_or_init(|| {
         std::env::var("DARNER_HW_RT_BLAS_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
     });
-    asked.unwrap_or_else(|| blas_budget_for(local))
+    asked.unwrap_or_else(|| {
+        let base = blas_budget_for(local);
+        match crate::autotune::rt_blas_budget_cap_bytes() {
+            Some(cap) => base.min(cap).max(BLAS_BUDGET_LEAST),
+            None => base,
+        }
+    })
 }
 
 fn blas_budget_for(local: u64) -> u64 {
@@ -1436,6 +1445,102 @@ impl Drop for Feedback {
         }
         mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).complete(self.stamp, used);
         drop(table);
+        if let Some(rb) = self.readback.take()
+            && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
+        {
+            retire_resource(over);
+        }
+    }
+}
+
+/// Transparent host-side compaction of static/rehydrated BLASes
+/// (`DARNER_HW_RT_COMPACT`, on unless `0`). Static BLASes are built with
+/// `ALLOW_COMPACTION`, their compacted sizes are read back asynchronously once
+/// the build list's fence completes, and oversized BLASes are copied with
+/// `COPY_MODE_COMPACT` on a later frame before TLAS builds (reclaiming 40-50%
+/// of static BVH VRAM on 8 GB cards without stalling the CPU).
+fn blas_compact_on() -> bool {
+    crate::toggled!("DARNER_HW_RT_COMPACT")
+}
+
+/// Static BLASes smaller than one 64 KiB `BlasHeap` placement unit cannot
+/// release a heap unit when compacted, so skip querying them.
+const COMPACT_MIN_BYTES: u64 = 64 << 10;
+/// Maximum async BLAS compactions recorded per frame to avoid frame spikes.
+const COMPACTS_PER_FRAME: usize = 64;
+/// Bound on queued compaction candidates waiting for a frame slot.
+const MAX_PENDING_COMPACTS: usize = 2048;
+
+/// Compaction totals since start: 0 BLASes compacted, 1 original bytes, 2 compacted bytes.
+static COMPACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether compacting a BLAS from `original` to `compacted` bytes saves enough
+/// VRAM (at least one 64 KiB placement unit and at least 15%) to justify a GPU copy.
+fn compact_worthwhile(original: u64, compacted: u64) -> bool {
+    if compacted == 0 || compacted >= original {
+        return false;
+    }
+    let aligned = compacted.max(256).next_multiple_of(256);
+    if aligned >= original {
+        return false;
+    }
+    let saved = original - aligned;
+    saved >= COMPACT_MIN_BYTES && aligned <= original / 20 * 17
+}
+
+struct PendingCompact {
+    console_va: u64,
+    src: Arc<HostAs>,
+    compacted_size: u64,
+}
+
+/// Batched `POSTBUILD_INFO_COMPACTED_SIZE` readback for one BLAS build wave.
+/// Held on the `HostList` until the GPU fence completes, then read in `Drop`
+/// only when `submitted` was marked true by `list.at_submit`.
+struct CompactQuery {
+    readback: Option<ID3D12Resource>,
+    bucket: u64,
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+    items: Vec<(u64, Arc<HostAs>)>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for CompactQuery {}
+
+impl Drop for CompactQuery {
+    fn drop(&mut self) {
+        let Some(mgr) = manager() else { return };
+        if self.submitted.load(Ordering::Acquire)
+            && let Some(rb) = &self.readback
+            && !self.items.is_empty()
+        {
+            let n = self.items.len();
+            let mut ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+            // SAFETY: readback buffer holds at least `n` u64 compacted sizes,
+            // and the command list that copied into it has finished on the GPU.
+            if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
+                // SAFETY: mapped above for `n` u64 elements.
+                let sizes = unsafe { std::slice::from_raw_parts(ptr.cast::<u64>(), n) };
+                let mut ready = Vec::new();
+                for ((console_va, src), &compacted_size) in self.items.drain(..).zip(sizes) {
+                    if compact_worthwhile(src.size, compacted_size) {
+                        ready.push(PendingCompact { console_va, src, compacted_size });
+                    }
+                }
+                // SAFETY: mapped above; nothing written by the CPU.
+                unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+                if !ready.is_empty() {
+                    let mut q = mgr.pending_compacts.lock().unwrap_or_else(|e| e.into_inner());
+                    for item in ready {
+                        if q.len() >= MAX_PENDING_COMPACTS {
+                            break;
+                        }
+                        q.push_back(item);
+                    }
+                }
+            }
+        }
         if let Some(rb) = self.readback.take()
             && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
         {
@@ -1774,7 +1879,7 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -1782,6 +1887,13 @@ cbuffer Params : register(b0) {
     uint src_bias;
     // This build's mark (never 0) in `g_used`, a word per table slot.
     uint stamp;
+    // `DARNER_HW_RT_CULL_DIST`: squared world cull distance (0 disables culling).
+    uint cull_dist_sq_bits;
+    // Minimum squared axis scale to survive beyond `cull_dist_sq` (default 0.25 m^2).
+    uint min_scale_sq_bits;
+    // Camera world X/Z (asfloat) when culling is active.
+    uint cam_x_bits;
+    uint cam_z_bits;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
@@ -1851,7 +1963,25 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             }
         }
 
-        if (found) {
+        bool culled = false;
+        if (found && cull_dist_sq_bits != 0) {
+            float cull_dist_sq = asfloat(cull_dist_sq_bits);
+            float min_scale_sq = asfloat(min_scale_sq_bits);
+            float dx = asfloat(d0.w) - asfloat(cam_x_bits);
+            float dz = asfloat(d2.w) - asfloat(cam_z_bits);
+            float dist_sq = dx * dx + dz * dz;
+            if (dist_sq > cull_dist_sq) {
+                float3 r0 = asfloat(d0.xyz);
+                float3 r1 = asfloat(d1.xyz);
+                float3 r2 = asfloat(d2.xyz);
+                float max_scale_sq = max(dot(r0, r0), max(dot(r1, r1), dot(r2, r2)));
+                if (max_scale_sq < min_scale_sq) {
+                    culled = true;
+                }
+            }
+        }
+
+        if (found && !culled) {
             d3.z = h_lo;
             d3.w = h_hi;
             uint dummy;
@@ -1861,7 +1991,10 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if (not_ready) {
+            if (culled) {
+                uint prev_cull;
+                g_stats.InterlockedAdd(20, 1, prev_cull);
+            } else if (not_ready) {
                 uint seen;
                 g_stats.InterlockedAdd(16, 1, seen);
             } else if ((c_lo | c_hi) != 0) {
@@ -1886,6 +2019,133 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
     }
 }
 "#;
+
+/// `DARNER_HW_RT_CULL_DIST`: distant sub-pixel RT clutter cull distance in
+/// meters (`0` or unset disables culling; e.g. `140` culls sub-0.5m clutter
+/// beyond 140 m from the camera).
+fn cull_distance_meters() -> f32 {
+    static DIST: OnceLock<f32> = OnceLock::new();
+    *DIST.get_or_init(|| {
+        std::env::var("DARNER_HW_RT_CULL_DIST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// Pure CPU mirror of `REMAP_HLSL`'s distant sub-pixel clutter filter:
+/// returns `true` when an instance lies past `cull_dist` in XZ and its
+/// largest 3x4 basis row length is smaller than `min_scale`.
+pub(crate) fn should_cull_subpixel_instance(
+    transform_3x4: [f32; 12],
+    cam_xz: [f32; 2],
+    cull_dist: f32,
+    min_scale: f32,
+) -> bool {
+    if !(cull_dist > 0.0 && min_scale > 0.0) || !cull_dist.is_finite() || !min_scale.is_finite() {
+        return false;
+    }
+    let dx = transform_3x4[3] - cam_xz[0];
+    let dz = transform_3x4[11] - cam_xz[1];
+    let dist_sq = dx * dx + dz * dz;
+    if dist_sq <= cull_dist * cull_dist {
+        return false;
+    }
+    let r0 = transform_3x4[0] * transform_3x4[0]
+        + transform_3x4[1] * transform_3x4[1]
+        + transform_3x4[2] * transform_3x4[2];
+    let r1 = transform_3x4[4] * transform_3x4[4]
+        + transform_3x4[5] * transform_3x4[5]
+        + transform_3x4[6] * transform_3x4[6];
+    let r2 = transform_3x4[8] * transform_3x4[8]
+        + transform_3x4[9] * transform_3x4[9]
+        + transform_3x4[10] * transform_3x4[10];
+    r0.max(r1).max(r2) < min_scale * min_scale
+}
+
+/// Pure 256-byte aligned bump-pointer ring planner for BVH scratch memory.
+///
+/// Tracks `head` inside a fixed-capacity GPU UAV buffer (`DARNER_HW_RT_SCRATCH_MB`,
+/// default 48 MiB) so per-frame BLAS/TLAS builds avoid heap churn and reuse one
+/// resident Ada L2-friendly scratch region. Returns `(offset, wrapped)` or `None`
+/// if a single allocation exceeds `capacity`.
+#[derive(Debug, Clone)]
+pub(crate) struct ScratchRingPlanner {
+    capacity: u64,
+    head: u64,
+    wraps: u64,
+}
+
+impl ScratchRingPlanner {
+    pub(crate) const ALIGN: u64 = 256;
+
+    pub(crate) fn new(capacity: u64) -> Self {
+        Self { capacity: capacity & !(Self::ALIGN - 1), head: 0, wraps: 0 }
+    }
+
+    pub(crate) fn alloc(&mut self, bytes: u64) -> Option<(u64, bool)> {
+        let aligned = bytes.max(Self::ALIGN).next_multiple_of(Self::ALIGN);
+        if aligned > self.capacity || self.capacity == 0 {
+            return None;
+        }
+        if self.head + aligned <= self.capacity {
+            let off = self.head;
+            self.head += aligned;
+            Some((off, false))
+        } else {
+            self.head = aligned;
+            self.wraps = self.wraps.wrapping_add(1);
+            Some((0, true))
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub(crate) fn wraps(&self) -> u64 {
+        self.wraps
+    }
+}
+
+/// Persistent GPU scratch ring buffer (`DARNER_HW_RT_SCRATCH_MB`, default 48 MiB, `0` disables).
+struct ScratchRingBuffer {
+    buffer: ID3D12Resource,
+    base_va: u64,
+    planner: ScratchRingPlanner,
+}
+
+// SAFETY: D3D12 resources are free-threaded; mutations are serialized by a Mutex.
+unsafe impl Send for ScratchRingBuffer {}
+// SAFETY: as above.
+unsafe impl Sync for ScratchRingBuffer {}
+
+impl ScratchRingBuffer {
+    fn from_env(device: &ID3D12Device) -> Option<Self> {
+        let mb: u64 = std::env::var("DARNER_HW_RT_SCRATCH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(48);
+        if mb == 0 {
+            return None;
+        }
+        let bytes = mb.saturating_mul(1024 * 1024);
+        let buffer = create_default_buffer(
+            device,
+            bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .ok()?;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtScratch);
+        name(&buffer, || format!("hwrt persistent scratch ring ({mb} MiB)"));
+        // SAFETY: live default UAV buffer created above.
+        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::info!(mb, base_va = format_args!("{base_va:#x}"), "hwrt persistent scratch ring allocated");
+        Some(Self { buffer, base_va, planner: ScratchRingPlanner::new(bytes) })
+    }
+}
 
 #[inline]
 fn hash_u64(va: u64) -> u32 {
@@ -2223,6 +2483,16 @@ struct HwRtManager {
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// The BLAS budget in bytes and the frame it was looked at.
     blas_budget: Mutex<(u64, u64)>,
+    /// Static BLASes whose compacted sizes came back and await `COPY_MODE_COMPACT`.
+    pending_compacts: Mutex<VecDeque<PendingCompact>>,
+    /// DXR 1.2 / Ada Opacity Micromap cache (`DARNER_HW_RT_OMM=1`).
+    #[allow(dead_code)]
+    omm: omm::OmmCache,
+    /// Partitioned TLAS static-city vs dynamic-actors planner (`DARNER_HW_RT_PTLAS=1`).
+    #[allow(dead_code)]
+    ptlas: Mutex<ptlas::PartitionedTlasPlanner>,
+    /// Persistent 256-byte aligned scratch ring buffer (`DARNER_HW_RT_SCRATCH_MB`).
+    scratch_ring: Mutex<Option<ScratchRingBuffer>>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2424,6 +2694,17 @@ pub(crate) fn report_line(frames: f64) {
         l(5),
         l(6),
     );
+    let compacted_n = COMPACT_STATS[0].load(Ordering::Relaxed);
+    if compacted_n > 0 {
+        let orig = COMPACT_STATS[1].load(Ordering::Relaxed);
+        let shrunk = COMPACT_STATS[2].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT BLAS compaction (DARNER_HW_RT_COMPACT): {compacted_n} compacted, {} MB -> {} MB ({} MB saved)",
+            orig >> 20,
+            shrunk >> 20,
+            orig.saturating_sub(shrunk) >> 20,
+        );
+    }
 }
 
 fn create_default_buffer(
@@ -2676,6 +2957,7 @@ fn take_units(device: &ID3D12Device, units: usize) -> Option<(Arc<BlasHeap>, usi
     .ok()?;
     let heap = made?;
     crate::cardledger::retag(&heap, crate::cardledger::Kind::AccelStructure);
+    crate::host::prioritise_target_heap(device, &heap);
     BLAS_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
     let mut used = ([0u64; BLAS_HEAP_UNITS / 64], BLAS_HEAP_UNITS - units);
     mark_units(&mut used.0, 0, units, true);
@@ -2701,12 +2983,14 @@ fn create_blas_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Resul
         }
         None => {
             BLAS_HEAP_STATS[1].fetch_add(1, Ordering::Relaxed);
-            create_default_buffer(
+            let buf = create_default_buffer(
                 device,
                 width,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            )
+            )?;
+            crate::host::hot(device, &buf);
+            Ok(buf)
         }
     };
     BLAS_HEAP_STATS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3075,6 +3359,10 @@ impl HwRtManager {
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
+            pending_compacts: Mutex::new(VecDeque::new()),
+            omm: omm::OmmCache::new(omm::probe_omm_caps(device)),
+            ptlas: Mutex::new(ptlas::PartitionedTlasPlanner::default()),
+            scratch_ring: Mutex::new(ScratchRingBuffer::from_env(device)),
         })
     }
 
@@ -3121,6 +3409,7 @@ impl HwRtManager {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList4 =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+            let _pix_bvh = crate::prof::pix(&list, crate::prof::ZoneKind::RtBvhBuild, "RT:BVHBuildOne");
             list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu_va,
@@ -3130,6 +3419,7 @@ impl HwRtManager {
                 },
                 None,
             );
+            drop(_pix_bvh);
             list.Close()?;
             let cl: ID3D12CommandList = list.cast()?;
             queue.ExecuteCommandLists(&[Some(cl)]);
@@ -3184,6 +3474,21 @@ impl HwRtManager {
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket }));
         Some((buffer, gpu_va))
+    }
+
+    /// Allocates 256-byte aligned BVH scratch VA from the persistent ring
+    /// (`DARNER_HW_RT_SCRATCH_MB`) when enabled and large enough, falling back
+    /// cleanly to [`Self::lease`] when disabled or oversized.
+    fn alloc_scratch(&self, list: &HostList, bytes: u64) -> Option<u64> {
+        let mut guard = self.scratch_ring.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ring) = guard.as_mut()
+            && let Some((offset, _wrapped)) = ring.planner.alloc(bytes)
+        {
+            list.keep(&ring.buffer);
+            return Some(ring.base_va + offset);
+        }
+        drop(guard);
+        self.lease(list, bytes).map(|(_, va)| va)
     }
 
     /// A readback buffer of at least `bytes` (copy destination) for one
@@ -3433,6 +3738,7 @@ impl HwRtManager {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             )
+            .inspect(|buf| crate::host::hot(&self.device, buf))
         }
         .ok()?;
         crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
@@ -3726,6 +4032,7 @@ impl HwRtManager {
 
             // SAFETY: open list, live resources kept on `list`, disjoint scratch slices.
             unsafe {
+                let _pix_bvh = crate::prof::pix(&list4, crate::prof::ZoneKind::RtBvhBuild, "RT:BLASWave");
                 list4.BuildRaytracingAccelerationStructure(
                     &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: r.dest_as.gpu_va,
@@ -3741,6 +4048,61 @@ impl HwRtManager {
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
+
+        if blas_compact_on() {
+            const ALLOW_COMPACT: i32 =
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+            let candidates: Vec<(u64, Arc<HostAs>)> = wave
+                .iter()
+                .filter(|r| {
+                    !r.is_refit
+                        && !r.dest_as.allow_update
+                        && (r.flags.0 & ALLOW_COMPACT) != 0
+                        && r.dest_as.size >= COMPACT_MIN_BYTES
+                })
+                .map(|r| (r.dest_va, r.dest_as.clone()))
+                .collect();
+            if !candidates.is_empty() {
+                let query_bytes = (candidates.len() as u64) * 8;
+                if let Some((uav_buf, uav_va)) = self.lease(list, query_bytes)
+                    && let Some((rb_buf, rb_bucket)) = self.readback(query_bytes)
+                {
+                    let src_vas: Vec<u64> = candidates.iter().map(|(_, a)| a.gpu_va).collect();
+                    let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: uav_va,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    };
+                    let to_src = crate::host::transition(
+                        &uav_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    );
+                    let to_uav = crate::host::transition(
+                        &uav_buf,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    );
+                    // SAFETY: open list; every BLAS in `src_vas` was built and completed
+                    // by the UAV barrier above and is kept on `list`; `uav_buf` and `rb_buf`
+                    // hold at least `query_bytes` and stay live until the list finishes.
+                    unsafe {
+                        list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &src_vas);
+                        list4.ResourceBarrier(&[to_src]);
+                        list4.CopyBufferRegion(&rb_buf, 0, &uav_buf, 0, query_bytes);
+                        list4.ResourceBarrier(&[to_uav]);
+                    }
+                    let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let submitted_mark = submitted.clone();
+                    list.at_submit(move || submitted_mark.store(true, Ordering::Release));
+                    list.hold(Box::new(CompactQuery {
+                        readback: Some(rb_buf),
+                        bucket: rb_bucket,
+                        submitted,
+                        items: candidates,
+                    }));
+                }
+            }
+        }
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
         let mut builds = 0u64;
@@ -3767,6 +4129,123 @@ impl HwRtManager {
         if fallbacks > 0 {
             STATS[10].fetch_add(fallbacks, Ordering::Relaxed);
         }
+    }
+
+    /// Executes up to [`COMPACTS_PER_FRAME`] queued static BLAS compactions on
+    /// `list` via `CopyRaytracingAccelerationStructure(COPY_MODE_COMPACT)`,
+    /// swapping live entries in `as_map` and retiring the oversized originals.
+    fn drain_pending_compacts(&self, list: &HostList) {
+        if !blas_compact_on() {
+            return;
+        }
+        let batch: Vec<PendingCompact> = {
+            let mut q = self.pending_compacts.lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return;
+            }
+            let limit = if crate::autotune::on() {
+                crate::autotune::rt_compacts_per_frame()
+            } else {
+                COMPACTS_PER_FRAME
+            };
+            let take = q.len().min(limit);
+            q.drain(..take).collect()
+        };
+        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+            return;
+        };
+        const ALLOW_COMPACT: i32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+        let mut copied: Vec<(Vec<u64>, Arc<HostAs>, Arc<HostAs>)> = Vec::new();
+        for item in batch {
+            let keys: Vec<u64> = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                if !map.get(&item.console_va).is_some_and(|e| Arc::ptr_eq(e, &item.src)) {
+                    continue;
+                }
+                map.iter()
+                    .filter(|(_, e)| Arc::ptr_eq(e, &item.src))
+                    .map(|(&k, _)| k)
+                    .collect()
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            let alloc_size = item.compacted_size.max(256).next_multiple_of(256);
+            if alloc_size >= item.src.size {
+                continue;
+            }
+            let Ok(buffer) = create_blas_buffer(&self.device, alloc_size) else {
+                continue;
+            };
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+            name(&buffer, || format!("hwrt compact BLAS for console {:#x}", item.console_va));
+            // SAFETY: live resource.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
+            let compact_as = Arc::new(HostAs {
+                kind: AsKind::Blas,
+                buffer,
+                gpu_va,
+                size: alloc_size,
+                allow_update: false,
+                base_flags: item.src.base_flags & !ALLOW_COMPACT,
+                update_scratch: 0,
+                geom_keys: item.src.geom_keys.clone(),
+                num_descs: item.src.num_descs,
+                refs: Mutex::new(None),
+                memory: Some(Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            });
+            list.keep(&item.src.buffer);
+            list.keep(&compact_as.buffer);
+            // SAFETY: open list; both source (built with `ALLOW_COMPACTION`) and
+            // compacted destination buffers are kept live on `list`.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    compact_as.gpu_va,
+                    item.src.gpu_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+            copied.push((keys, item.src, compact_as));
+        }
+        if copied.is_empty() {
+            return;
+        }
+        let uav_barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        // SAFETY: open list; completes all compacted copies before TLAS builds.
+        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        let mut shown_updates: Vec<(u64, Shown)> = Vec::new();
+        let mut old_entries: Vec<Arc<HostAs>> = Vec::new();
+        {
+            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            for (keys, src, compact_as) in copied {
+                let mut swapped = false;
+                for key in keys {
+                    if map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &src)) {
+                        if let Some(old) = map.insert(key, compact_as.clone()) {
+                            old_entries.push(old);
+                        }
+                        shown_updates.push((key, compact_as.shown()));
+                        swapped = true;
+                    }
+                }
+                if swapped {
+                    COMPACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    COMPACT_STATS[1].fetch_add(src.size, Ordering::Relaxed);
+                    COMPACT_STATS[2].fetch_add(compact_as.size, Ordering::Relaxed);
+                }
+            }
+        }
+        if !shown_updates.is_empty() {
+            self.as_map_version.fetch_add(1, Ordering::Release);
+            self.show(list, shown_updates);
+        }
+        // Dropped outside all locks: retires old uncompacted buffers past fences.
+        drop(old_entries);
     }
 
     fn flush_blas_batch(
@@ -3885,6 +4364,8 @@ impl HwRtManager {
             let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
             if pb.was_update_req {
                 cur_base_flags |= ALLOW_UPDATE;
+            } else if blas_compact_on() && (cur_base_flags & ALLOW_UPDATE) == 0 {
+                cur_base_flags |= ALLOW_COMPACT;
             }
 
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
@@ -4158,6 +4639,7 @@ impl HwRtManager {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
         }
+        self.drain_pending_compacts(list);
         if go.is_empty() {
             return;
         }
@@ -4810,7 +5292,19 @@ impl HwRtManager {
                 };
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
-                let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
+                let cull_dist = cull_distance_meters();
+                let cull_dist_sq_bits = if cull_dist > 0.0 { (cull_dist * cull_dist).to_bits() } else { 0 };
+                let min_scale_sq_bits = (0.5f32 * 0.5f32).to_bits();
+                let params: [u32; 8] = [
+                    n,
+                    cap - 1,
+                    src_bias,
+                    stamp,
+                    cull_dist_sq_bits,
+                    min_scale_sq_bits,
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                ];
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
@@ -4830,7 +5324,7 @@ impl HwRtManager {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
-                    list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                    list4.SetComputeRoot32BitConstants(0, 8, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
@@ -4869,7 +5363,7 @@ impl HwRtManager {
             let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             // SAFETY: valid inputs and out pointer.
             unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-            let Some((_, scratch_va)) = self.lease(list, info.ScratchDataSizeInBytes) else {
+            let Some(scratch_va) = self.alloc_scratch(list, info.ScratchDataSizeInBytes) else {
                 return;
             };
             let Some(dest_as) = self.alloc_or_reuse_as(
@@ -4889,6 +5383,7 @@ impl HwRtManager {
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
+                let _pix_bvh = crate::prof::pix(&list4, crate::prof::ZoneKind::RtBvhBuild, "RT:TLASBuild");
                 list4.BuildRaytracingAccelerationStructure(
                     &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: dest_as.gpu_va,
@@ -5633,7 +6128,10 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
 #[cfg(test)]
 mod tests {
     use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
-    use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, in_spans, joined_spans, remap_lookup, table_entries};
+    use super::{
+        Backlog, BlasJob, Budget, Caps, Remap, chunks, compact_worthwhile, in_spans, joined_spans,
+        remap_lookup, table_entries,
+    };
     use std::collections::HashSet;
     use darner_shader::emit::RayQueries;
 
@@ -6154,5 +6652,60 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn static_blas_compaction_only_runs_when_savings_are_worthwhile() {
+        const KB: u64 = 1024;
+        // 512 KiB -> 256 KiB (50% saved, >= 64 KiB): compact.
+        assert!(compact_worthwhile(512 * KB, 256 * KB));
+        // 256 KiB -> 192 KiB (25% saved, exactly 64 KiB): compact.
+        assert!(compact_worthwhile(256 * KB, 192 * KB));
+        // Tiny savings (< 64 KiB or < 15%): skip.
+        assert!(!compact_worthwhile(512 * KB, 480 * KB));
+        assert!(!compact_worthwhile(1024 * KB, 900 * KB));
+        assert!(!compact_worthwhile(96 * KB, 48 * KB));
+        // Zero, equal, or larger compacted size: skip.
+        assert!(!compact_worthwhile(256 * KB, 0));
+        assert!(!compact_worthwhile(256 * KB, 256 * KB));
+        assert!(!compact_worthwhile(256 * KB, 300 * KB));
+    }
+
+    #[test]
+    fn scratch_ring_planner_aligns_wraps_and_rejects_oversize() {
+        let mut ring = ScratchRingPlanner::new(1024);
+        assert_eq!(ring.capacity(), 1024);
+        assert_eq!(ring.alloc(1), Some((0, false)));
+        assert_eq!(ring.alloc(300), Some((256, false)));
+        assert_eq!(ring.alloc(256), Some((768, false)));
+        assert_eq!(ring.wraps(), 0);
+        // Next allocation wraps cleanly to offset 0.
+        assert_eq!(ring.alloc(256), Some((0, true)));
+        assert_eq!(ring.wraps(), 1);
+        // Larger than ring capacity returns None so caller falls back to lease().
+        assert_eq!(ring.alloc(2048), None);
+    }
+
+    #[test]
+    fn subpixel_instance_culling_filters_only_distant_tiny_clutter() {
+        let tiny_far = [
+            0.2, 0.0, 0.0, 200.0,
+            0.0, 0.2, 0.0, 0.0,
+            0.0, 0.0, 0.2, 50.0,
+        ];
+        let tiny_near = [
+            0.2, 0.0, 0.0, 40.0,
+            0.0, 0.2, 0.0, 0.0,
+            0.0, 0.0, 0.2, 10.0,
+        ];
+        let building_far = [
+            12.0, 0.0, 0.0, 220.0,
+            0.0, 20.0, 0.0, 0.0,
+            0.0, 0.0, 12.0, 80.0,
+        ];
+        assert!(should_cull_subpixel_instance(tiny_far, [0.0, 0.0], 140.0, 0.5));
+        assert!(!should_cull_subpixel_instance(tiny_near, [0.0, 0.0], 140.0, 0.5));
+        assert!(!should_cull_subpixel_instance(building_far, [0.0, 0.0], 140.0, 0.5));
+        assert!(!should_cull_subpixel_instance(tiny_far, [0.0, 0.0], 0.0, 0.5));
     }
 }

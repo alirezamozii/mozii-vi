@@ -25,7 +25,7 @@
 //! title memory. A title write that happened between the copy's refresh and
 //! the block being armed is kept, and the write-watch still sees it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -122,7 +122,17 @@ impl Book {
             now - p.until < p.window
         });
         // A view eager again under another record keeps its bit.
-        views.retain(|v| self.blocks.values().all(|p| now >= p.until || !p.views.contains(v)));
+        let still_eager: HashSet<usize> = self
+            .blocks
+            .values()
+            .filter(|p| now < p.until)
+            .flat_map(|p| p.views.iter().copied())
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        if !still_eager.is_empty() {
+            views.retain(|v| !still_eager.contains(v));
+        }
         (blocks, views)
     }
 
